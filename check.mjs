@@ -65,6 +65,16 @@ if (tft) {
   } else check('tags for the negative-evidence check exist', false);
 }
 
+// 4d. Studio x tag: "Asshole Fever" is mostly twosomes but never tags one on its BBG scenes.
+{
+  const bbg = nameToId['threesome (bbg)'], ts = nameToId['twosome (straight)'];
+  const sid = Object.entries(model.studioNames).find(([, n]) => n === 'Asshole Fever');
+  if (bbg && ts && sid) {
+    const res = recommend({ tags: [bbg], studio: sid[0] }, model, config);
+    check('studio x tag: BBG at Asshole Fever -> no "Twosome (Straight)"', !res.some((r) => r.tagId === ts), `${res.length} suggestions, tables for studio: ${Object.keys((model.st || {})[sid[0]] || {}).length}`);
+  } else check('tags/studio for the studio x tag check exist', false);
+}
+
 // 4c. Composition-conditioned co-occurrence: one female performer + "Brown Hair (Female)"
 //     -> other hair-colour tags drop out; with two females "Blonde" stays possible.
 {

@@ -14,6 +14,7 @@
 //     attr:  { [key]: { n, t } }                  g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
 //     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
 //     cc:    { [compKey]: { [ci]: { n, t } } }    co-occurrence of ci given the cast (corrections)
+//     st:    { [sid]: { [ci]: { n, t } } }        co-occurrence of ci given the studio (corrections)
 //     year:  { [year]: { n, t } }
 //     combo: { "p1|p2[|p3..]": { n, t } }         orders 2..comboMaxOrder, bounded per order
 //     ps:    { "p|s": { n, t } }                  bounded by perfStudioMinScenes / maxPerfStudios
@@ -32,7 +33,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 20, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 20, studioTag: 12, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -74,6 +75,7 @@ export function buildArtifacts(raw, config) {
   const studio = new Map(), perf = new Map(), attr = new Map(), comp = new Map(), year = new Map(), combo = new Map(), ps = new Map();
   const perfYear = new Map(); // pid -> Map(year -> Tbl)
   const ccAcc = new Map(); // "comp|tagIdx" -> Tbl (co-occurrence given the cast composition)
+  const stAcc = new Map(); // "studio|tagIdx" -> Tbl (co-occurrence given the studio)
   let N = 0;
 
   for (const row of raw.scenes) {
@@ -90,7 +92,7 @@ export function buildArtifacts(raw, config) {
     }
     const y = date && /^\d{4}/.test(String(date)) ? String(date).slice(0, 4) : null;
     const s = sid != null ? String(sid) : null;
-    if (s) tbl(studio, s).bump(tids);
+    if (s) { tbl(studio, s).bump(tids); for (const ti of tids) tbl(stAcc, s + '|' + ti).bump(tids); }
     if (y) tbl(year, y).bump(tids);
     const P = []; const pseen = new Set();
     for (const p of pidsRaw || []) { const id = String(p); if (!pseen.has(id)) { pseen.add(id); P.push(id); } }
@@ -223,6 +225,22 @@ export function buildArtifacts(raw, config) {
     perfNames[p] = (pr && pr.name) || p;
   }
 
+  // Conditioned tables keep separate quotas of positive and negative
+  // corrections (top-k each by impact) so a strong negative is never crowded
+  // out by other negatives - a suppressed tag only needs to be found when it
+  // would otherwise be suggested, so every well-supported one should be there.
+  function topSplit(scored, k) {
+    scored.sort((a, b) => b[2] - a[2] || a[0] - b[0]);
+    const flat = [];
+    let pos = 0, neg = 0;
+    for (const [c, count, , isNeg] of scored) {
+      if (isNeg ? neg >= k : pos >= k) continue;
+      if (isNeg) neg++; else pos++;
+      flat.push(c, count);
+    }
+    return flat;
+  }
+
   // Composition-conditioned co-occurrence: for (cast composition K, tag t) the
   // tags whose rate given (t, K) differs most from their rate given t alone.
   // Ranked by expected impact prior(c) * min(|correction|, cap); stored as
@@ -248,12 +266,10 @@ export function buildArtifacts(raw, config) {
         const pPlain = clampP(shrunk(countAll, base[ti], prior(c), mSel));
         const corr = logit(clampP(shrunk(countK, t.n, pPlain, mSel))) - logit(pPlain);
         if (Math.abs(corr) < 0.3) continue;
-        scored.push([c, countK, prior(c) * Math.min(Math.abs(corr), capSel)]);
+        scored.push([c, countK, prior(c) * Math.min(Math.abs(corr), capSel), corr < 0]);
       }
       if (!scored.length) continue;
-      scored.sort((a, b) => b[2] - a[2] || a[0] - b[0]);
-      const flat = [];
-      for (const [c, count] of scored.slice(0, K.tagComp)) flat.push(c, count);
+      const flat = topSplit(scored, K.tagComp);
       if (!cc[ck]) cc[ck] = {};
       cc[ck][ti] = { n: t.n, t: flat };
       perOrder[ck] = (perOrder[ck] || 0) + 1;
@@ -261,6 +277,45 @@ export function buildArtifacts(raw, config) {
     cc._summary = perOrder;
   }
   const ccSummary = cc._summary; delete cc._summary;
+
+  // Studio x tag: same construction as cc, conditioning on the studio; the
+  // correction is measured against studio-shift + tag-shift (the NB parts).
+  const st = {};
+  let stCount = 0;
+  {
+    const minStudioN = B.minStudioTagStudioN ?? 100;
+    const minPairN = B.minStudioTagN ?? 20;
+    const entries = [];
+    for (const [key, t] of stAcc) {
+      const [s, tiS] = key.split('|'); const ti = Number(tiS);
+      const sT = studio.get(s);
+      if (!sT || sT.n < minStudioN || t.n < minPairN) continue;
+      const plain = coocAdj.get(ti); if (!plain) continue;
+      const scored = [];
+      for (let c = 0; c < T; c++) {
+        if (c === ti) continue;
+        const countST = t.c.get(c) || 0;
+        if (countST === 0 && t.n * prior(c) < (B.minExpectedNeg ?? 5)) continue;
+        if (countST > 0 && countST < minCount) continue;
+        // NB prediction: prior + studio shift + tag shift (each shrunk with mSel)
+        const dS = logit(clampP(shrunk(sT.c.get(c) || 0, sT.n, prior(c), mSel))) - logit(prior(c));
+        const dT = logit(clampP(shrunk(plain.c.get(c) || 0, base[ti], prior(c), mSel))) - logit(prior(c));
+        const pNb = clampP(1 / (1 + Math.exp(-(logit(prior(c)) + dS + dT))));
+        const corr = logit(clampP(shrunk(countST, t.n, pNb, mSel))) - logit(pNb);
+        if (Math.abs(corr) < 0.3) continue;
+        scored.push([c, countST, prior(c) * Math.min(Math.abs(corr), capSel), corr < 0]);
+      }
+      if (!scored.length) continue;
+      const flat = topSplit(scored, K.studioTag);
+      entries.push([s, ti, t.n, flat, Math.max(...scored.map((x) => x[2]))]);
+    }
+    entries.sort((a, b) => b[4] - a[4]);
+    for (const [s, ti, n, flat] of entries.slice(0, B.maxStudioTagTables ?? 20000)) {
+      if (!st[s]) st[s] = {};
+      st[s][ti] = { n, t: flat };
+      stCount++;
+    }
+  }
 
   const hier = {};
   for (const t of tagRows) {
@@ -292,6 +347,7 @@ export function buildArtifacts(raw, config) {
     ps: pss.out,
     hier,
     cc,
+    st,
     perfNames,
     studioNames: raw.studioNames || {},
   };
@@ -307,6 +363,7 @@ export function buildArtifacts(raw, config) {
     combosByOrder: combos.perOrder,
     perfStudios: Object.keys(model.ps).length,
     compCoocTables: ccSummary,
+    studioTagTables: stCount,
   };
   return { model, summary };
 }

@@ -164,7 +164,7 @@ export function recommend(ctx, model, config) {
     let x = cand.get(c);
     if (!x) { x = { d: 0, r: [] }; cand.set(c, x); }
     x.d += delta;
-    if (label && delta > 0) x.r.push([delta, label]);
+    if (label) x.r.push([delta, label]);
   };
 
   // --- tag co-occurrence ---------------------------------------------------
@@ -189,7 +189,7 @@ export function recommend(ctx, model, config) {
     for (let i = 0; i < flat.length; i += 2) {
       const c = flat[i]; if (existing.has(c)) continue;
       const d = deltaOf(flat[i + 1], n, c, S.mTag);
-      if (d < 0) add(c, wTagNeg * Math.max(d, -negCap), null);
+      if (d < 0) add(c, wTagNeg * Math.max(d, -negCap), `rarely with "${model.names[t]}"`);
     }
   }
 
@@ -207,7 +207,7 @@ export function recommend(ctx, model, config) {
     if (wStudioNeg && tb.neg) for (let i = 0; i < tb.neg.length; i += 2) {
       const c = tb.neg[i]; if (existing.has(c)) continue;
       const d = deltaOf(tb.neg[i + 1], tb.n, c, S.mStudio);
-      if (d < 0) { studioDelta.set(c, Math.max(d, -negCap)); add(c, wStudioNeg * Math.max(d, -negCap), null); }
+      if (d < 0) { studioDelta.set(c, Math.max(d, -negCap)); add(c, wStudioNeg * Math.max(d, -negCap), `rare at studio "${sName}"`); }
     }
   }
 
@@ -315,14 +315,35 @@ export function recommend(ctx, model, config) {
   // one female performer, "Brown Hair (Female)" all but rules out "Blonde"
   // (they only co-occur in two-female scenes); a tag that marks an untracked
   // extra performer shows the opposite and pushes back. Learned from counts.
+  // Exactly what the plain tag terms (positive or negative) added for (t, c);
+  // the conditioned tables below correct on top of it.
+  const plainApplied = (t, c) => {
+    const pos = model.cooc[t]; if (pos) { const k = flatGet(pos, c, 0); if (k) { const d = deltaOf(k, base[t], c, S.mTag); if (d > 0) return wTag * d; } }
+    const neg = model.coocNeg && model.coocNeg[t]; if (neg && wTagNeg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? wTagNeg * Math.max(d, -negCap) : 0; }
+    return 0;
+  };
+  const capNeg = S.negCapComp || 6;
+
+  // --- studio x tag: how an existing tag's co-occurrence with c changes AT
+  // this studio, beyond studio + tag separately. E.g. a studio that mostly
+  // shoots twosomes, but never tags one on its threesome scenes.
+  const wStudioTag = w('studioTag');
+  if (studio && wStudioTag && model.st && model.st[studio]) {
+    const sName = (model.studioNames && model.studioNames[studio]) || studio;
+    for (const t of existing) {
+      const tb = model.st[studio][t]; if (!tb) continue;
+      for (let i = 0; i < tb.t.length; i += 2) {
+        const c = tb.t[i]; if (existing.has(c)) continue;
+        const basep = lp(c) + plainApplied(t, c) + wStudio * (studioDelta.get(c) || 0);
+        let d = logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mStudioTag))) - basep;
+        d = Math.max(d, -capNeg);
+        add(c, wStudioTag * d, `${d > 0 ? 'with' : 'rarely with'} "${model.names[t]}" at "${sName}"`);
+      }
+    }
+  }
+
   const wTagComp = w('tagComp');
   if (compKey && wTagComp && model.cc && model.cc[compKey]) {
-    const capNeg = S.negCapComp || 6;
-    const plainApplied = (t, c) => { // exactly what the plain tag terms added for (t, c)
-      const pos = model.cooc[t]; if (pos) { const k = flatGet(pos, c, 0); if (k) { const d = deltaOf(k, base[t], c, S.mTag); if (d > 0) return wTag * d; } }
-      const neg = model.coocNeg && model.coocNeg[t]; if (neg && wTagNeg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? wTagNeg * Math.max(d, -negCap) : 0; }
-      return 0;
-    };
     for (const t of existing) {
       const tb = model.cc[compKey][t]; if (!tb) continue;
       for (let i = 0; i < tb.t.length; i += 2) {
@@ -330,7 +351,7 @@ export function recommend(ctx, model, config) {
         const basep = lp(c) + plainApplied(t, c);
         let d = logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mTagComp))) - basep;
         d = Math.max(d, -capNeg);
-        add(c, wTagComp * d, d > 0 ? `with "${model.names[t]}" given ${compLabel(compKey)}` : null);
+        add(c, wTagComp * d, `${d > 0 ? 'with' : 'rarely with'} "${model.names[t]}" given ${compLabel(compKey)}`);
       }
     }
   }
@@ -418,16 +439,29 @@ export function recommend(ctx, model, config) {
     if (x.d <= 0) continue; // net evidence against (or none): never show
     const lg = lp(c) + x.d;
     x.r.sort((a, b) => b[0] - a[0]);
-    out.push({
+    const pos = x.r.filter((r) => r[0] > 0).slice(0, 3);
+    const neg = x.r.filter((r) => r[0] < 0).slice(-1); // strongest counter-evidence, if any
+    const row = {
       tagId: String(model.tags[c]),
       name: model.names[c],
       p: round3(sigmoid(cal ? cal.a * lg + cal.b : lg)),
       logit: round3(lg),
       score: round3(x.d),
-      reasons: x.r.slice(0, 3).map(([d, label]) => `${label} ${TIMES}${fmtLift(Math.exp(d))}`),
+      reasons: [...pos, ...neg].map(([d, label]) => `${label} ${TIMES}${fmtLift(Math.exp(d))}`),
       _k: byEvidence ? x.d : lg,
-    });
+    };
+    if (S.explain) row.contrib = x.r.map(([d, label]) => [round3(d), label]);
+    out.push(row);
   }
   out.sort((a, b) => b._k - a._k || a.name.localeCompare(b.name));
-  return out.slice(0, S.topN || 15).map(({ _k, ...r }) => r);
+  let top = out.slice(0, S.topN || 15);
+  // Display floor: calibrated rows below minP are noise (in this library the
+  // hidden-tag hit rate under p = 0.10 is ~2%), so drop them, but always keep
+  // a few rows so sparse contexts still show something.
+  if (S.minP) {
+    const kept = top.filter((r) => r.p >= S.minP);
+    const floor = S.minRows == null ? 5 : S.minRows;
+    top = kept.length >= floor ? kept : top.slice(0, floor);
+  }
+  return top.map(({ _k, ...r }) => r);
 }

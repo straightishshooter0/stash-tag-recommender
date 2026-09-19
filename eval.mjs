@@ -65,10 +65,36 @@ const cases = test.map((r, i) => {
 });
 
 // --- metrics -----------------------------------------------------------------
+// contradiction@15: share of top-15 suggestions that a KEPT tag strongly
+// contradicts in the training fold - co-occurrence rate below prior/4 where at
+// least `minExpected` co-occurrences were expected. Full (untruncated) counts.
+const T = model.tags.length;
+const tagIdx = new Map(model.tags.map((id, i) => [id, i]));
+const fullCooc = new Map(); // a*T+b -> count (a<b), over train scenes
+const trainTagN = new Array(T).fill(0);
+for (const r of trainRaw.scenes) {
+  const tids = [...new Set((r[4] || []).map((t) => tagIdx.get(String(t))).filter((x) => x != null))].sort((a, b) => a - b);
+  if (!tids.length) continue;
+  for (const c of tids) trainTagN[c]++;
+  for (let i = 0; i < tids.length; i++) for (let j = i + 1; j < tids.length; j++) { const k = tids[i] * T + tids[j]; fullCooc.set(k, (fullCooc.get(k) || 0) + 1); }
+}
+const contradicted = (keptIds, cId, minExpected = 5) => {
+  const c = tagIdx.get(cId); if (c == null) return false;
+  const pc = trainTagN[c] / model.N;
+  for (const kid of keptIds) {
+    const t = tagIdx.get(kid); if (t == null) continue;
+    if (trainTagN[t] * pc < minExpected) continue;
+    const count = fullCooc.get(t < c ? t * T + c : c * T + t) || 0;
+    if (count / trainTagN[t] < pc / 4) return true;
+  }
+  return false;
+};
+
 const BUCKETS = [0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.01];
-function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
-function tally(M, held, top) {
+function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, contra: 0, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
+function tally(M, held, top, kept) {
   M.n++;
+  if (kept) M.contra += top.filter((r) => contradicted(kept, r.tagId)).length / Math.max(1, top.length);
   const hits = top.filter((r) => held.has(r.tagId));
   M.recall15 += hits.length / held.size;
   M.hit15 += hits.length ? 1 : 0;
@@ -82,8 +108,10 @@ function tally(M, held, top) {
   }
 }
 function finish(M, label, ms) {
+  const contra = M.contra / M.n;
   return {
-    label, n: M.n, recall15: M.recall15 / M.n, hit15: M.hit15 / M.n, prec5: M.prec5 / M.n, mrr: M.mrr / M.n, msPerScene: ms / M.n,
+    label, n: M.n, recall15: M.recall15 / M.n, hit15: M.hit15 / M.n, prec5: M.prec5 / M.n, mrr: M.mrr / M.n, contra, msPerScene: ms / M.n,
+    composite: M.recall15 / M.n - (E.contraPenalty ?? 1) * contra,
     calib: M.calib.map((b) => ({ range: `${b.lo.toFixed(2)}-${Math.min(b.hi, 1).toFixed(2)}`, n: b.n, meanP: b.n ? b.psum / b.n : null, hitRate: b.n ? b.hits / b.n : null })),
   };
 }
@@ -91,7 +119,7 @@ function finish(M, label, ms) {
 function evaluate(scoring, label) {
   const M = fresh(); const t = Date.now();
   const cfg = { scoring: Object.assign({}, scoring, { topN: 15 }) };
-  for (const cs of cases) tally(M, cs.held, recommend(cs.ctx, model, cfg));
+  for (const cs of cases) tally(M, cs.held, recommend(cs.ctx, model, cfg), cs.ctx.tags);
   return finish(M, label, Date.now() - t);
 }
 // Platt scaling: fit p = sigmoid(a * logit + b) to (raw logit, hidden-tag hit)
@@ -132,13 +160,13 @@ function evaluatePopularity() {
     const kept = new Set(cs.ctx.tags);
     const top = [];
     for (const [ci] of order) { const id = model.tags[ci]; if (kept.has(id)) continue; top.push({ tagId: id, p: null }); if (top.length === 15) break; }
-    tally(M, cs.held, top);
+    tally(M, cs.held, top, cs.ctx.tags);
   }
   return finish(M, 'popularity baseline', Date.now() - t);
 }
 
 const pct = (x) => (x * 100).toFixed(1).padStart(5) + '%';
-const fmt = (r) => `${r.label.padEnd(36)} recall@15 ${pct(r.recall15)}  hit@15 ${pct(r.hit15)}  prec@5 ${pct(r.prec5)}  MRR ${r.mrr.toFixed(3)}  ${r.msPerScene.toFixed(2)} ms/scene`;
+const fmt = (r) => `${r.label.padEnd(36)} recall@15 ${pct(r.recall15)}  hit@15 ${pct(r.hit15)}  prec@5 ${pct(r.prec5)}  MRR ${r.mrr.toFixed(3)}  contra@15 ${pct(r.contra)}  ${r.msPerScene.toFixed(2)} ms/scene`;
 const deepSet = (obj, dotted, v) => { const parts = dotted.split('.'); let o = obj; for (const k of parts.slice(0, -1)) o = o[k] = Object.assign({}, o[k]); o[parts[parts.length - 1]] = v; };
 const clone = (s) => JSON.parse(JSON.stringify(s));
 
@@ -181,13 +209,15 @@ if (args.tune) {
     'weights.studioNeg': [0, 0.5, 1, 1.5, 2],
     negCap: [2, 4, 8],
     'weights.tagComp': [0, 0.5, 1, 1.5],
+    'weights.studioTag': [0, 0.5, 1, 1.5],
     mTagComp: [3, 10, 30],
+    mStudioTag: [3, 10, 30],
     negCapComp: [3, 6, 10],
     mTag: [3, 10, 30, 100], mPerf: [3, 10, 30, 100], mYear: [2, 5, 15, 50], mStudio: [5, 20, 60, 200],
     mAttr: [20, 50, 200, 1000], mComp: [20, 50, 200, 1000], mYearBase: [30, 100, 300, 1000], mCombo: [2, 5, 15, 50], mPerfStudio: [2, 5, 15, 50],
     halfLifeYears: [0, 1, 2, 3, 6],
   };
-  const objective = args.objective || 'recall15';
+  const objective = args.objective || E.objective || 'composite'; // recall15 - contraPenalty * contra@15
   let best = clone(config.scoring); let bestR = evaluate(best, 'tune start');
   log(`tuning objective=${objective}, start ${(bestR[objective] * 100).toFixed(2)}`);
   for (let pass = 0; pass < 2; pass++) {

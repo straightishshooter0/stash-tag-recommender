@@ -33,11 +33,15 @@
       "perfStudio": 8,
       "coocNeg": 20,
       "studioNeg": 20,
-      "tagComp": 20
+      "tagComp": 16,
+      "studioTag": 12
     },
     "minExpectedNeg": 5,
     "minCompN": 500,
-    "minTagCompN": 20
+    "minTagCompN": 20,
+    "minStudioTagStudioN": 100,
+    "minStudioTagN": 20,
+    "maxStudioTagTables": 20000
   },
   "scoring": {
     "mTag": 3,
@@ -46,9 +50,9 @@
     "mStudio": 5,
     "mAttr": 200,
     "mComp": 1000,
-    "mYearBase": 100,
-    "mCombo": 5,
-    "mPerfStudio": 5,
+    "mYearBase": 1000,
+    "mCombo": 50,
+    "mPerfStudio": 15,
     "attrAgg": "mean",
     "halfLifeYears": 3,
     "maxLookbackYears": 12,
@@ -63,30 +67,36 @@
       "attr": 0.25,
       "studio": 0.75,
       "comp": 0.25,
-      "year": 0,
+      "year": 0.25,
       "combo": 1,
       "perfStudio": 1,
       "hierarchy": 1,
       "text": 0,
-      "tagNeg": 0.5,
+      "tagNeg": 2,
       "studioNeg": 1,
-      "tagComp": 0.5
+      "tagComp": 0.5,
+      "studioTag": 0.5
     },
     "confidence": {
       "high": 0.4,
       "medium": 0.15
     },
-    "negCap": 4,
+    "negCap": 8,
     "mTagComp": 3,
-    "negCapComp": 6,
+    "negCapComp": 10,
+    "mStudioTag": 3,
     "calibration": {
-      "a": 0.3938,
-      "b": -1.3913
-    }
+      "a": 0.3729,
+      "b": -1.4126
+    },
+    "minP": 0.1,
+    "minRows": 5
   },
   "eval": {
     "seed": 1,
     "test": 4000,
-    "holdout": 0.5
+    "holdout": 0.5,
+    "objective": "composite",
+    "contraPenalty": 1
   }
 }
