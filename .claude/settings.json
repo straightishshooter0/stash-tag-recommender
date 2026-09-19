@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node build/index.mjs:*)",
+      "Bash(node eval.mjs:*)",
+      "Bash(node check.mjs)",
+      "Bash(node server.mjs)",
+      "Bash(node --input-type=module -e:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git status:*)",
+      "Bash(git log:*)",
+      "Bash(git diff:*)"
+    ]
+  }
+}

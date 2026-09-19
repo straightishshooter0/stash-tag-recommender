@@ -1,0 +1,70 @@
+/* Stash scene-editor tag recommender panel (injected via plugin.yml ui.css).
+   Normally sits in the edit form directly under the Tags field;
+   .tagrec-panel--fixed is the top-right fallback when the field is not found. */
+
+#tagrec-panel {
+  width: 100%;
+  max-height: 340px;
+  overflow-y: auto;
+  background: #1d1d24;
+  color: #e6e6ea;
+  border: 1px solid #33333f;
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  z-index: 10000;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  margin: 8px 0 16px;
+}
+#tagrec-panel.tagrec-panel--fixed {
+  position: fixed; top: 72px; right: 16px; width: 300px; max-height: 60vh; margin: 0;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+#tagrec-panel .tagrec-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px; border-bottom: 1px solid #2c2c36; font-weight: 600;
+  position: sticky; top: 0; background: #1d1d24;
+}
+#tagrec-panel .tagrec-close { background: none; border: 0; color: #8b8b96; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+#tagrec-panel .tagrec-close:hover { color: #e6e6ea; }
+#tagrec-panel .tagrec-status { padding: 6px 12px 0; color: #f0a8a8; font-size: 11px; }
+#tagrec-panel .tagrec-status:empty { display: none; }
+#tagrec-panel .tagrec-list { padding: 6px 0; }
+#tagrec-panel .tagrec-empty { padding: 12px; color: #8b8b96; font-size: 12px; }
+#tagrec-panel .tagrec-row { padding: 5px 12px; }
+
+/* Chip tinted by confidence tier (posterior probability, see src/ui.js tierClass). */
+#tagrec-panel .tagrec-chip {
+  display: inline-block; max-width: calc(100% - 84px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  vertical-align: top; background: #262630; color: #e6e6ea; border: 1px solid #33333f; border-left-width: 3px;
+  border-radius: 6px; padding: 5px 8px; font-size: 13px; cursor: pointer;
+}
+#tagrec-panel .tagrec-chip:hover { filter: brightness(1.2); }
+#tagrec-panel .tagrec-chip.tagrec-high { background: #1c3a26; border-color: #2f7d45; color: #b8f0c8; }
+#tagrec-panel .tagrec-chip.tagrec-med { background: #3a2f1c; border-color: #8a6d2f; color: #f0d9a8; }
+#tagrec-panel .tagrec-chip.tagrec-low { background: #232a3a; border-color: #3d4b66; color: #aab8d0; }
+
+#tagrec-panel .tagrec-copy {
+  display: inline-block; vertical-align: top; margin-left: 6px; background: none; border: 1px solid #33333f;
+  border-radius: 4px; color: #8b8b96; font-size: 12px; line-height: 1.5; padding: 3px 7px; cursor: pointer;
+}
+#tagrec-panel .tagrec-copy:hover { color: #e6e6ea; border-color: #4c6ef5; }
+#tagrec-panel .tagrec-p {
+  display: inline-block; margin-left: 8px; vertical-align: top; padding-top: 5px; color: #8b8b96;
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+#tagrec-panel .tagrec-reasons { color: #8b8b96; font-size: 11px; margin-top: 2px; line-height: 1.35; }
+
+/* Confirmation pulse on the freshly staged chip in the Tags selector. */
+.react-select__multi-value.tagrec-flash { animation: tagrec-flash 1.2s ease-out; }
+@keyframes tagrec-flash {
+  0%   { background-color: #4c6ef5; border-radius: 4px; }
+  100% { background-color: transparent; }
+}
+
+#tagrec-toggle {
+  position: fixed; right: 16px; bottom: 16px; z-index: 10000; background: #1d1d24; color: #e6e6ea;
+  border: 1px solid #33333f; border-radius: 999px; padding: 8px 12px; font-size: 15px; cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+#tagrec-toggle:hover { border-color: #4c6ef5; }

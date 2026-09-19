@@ -1,0 +1,387 @@
+// Pure, dependency-free scoring core. Shared by Node (eval, check, server) and
+// the browser bundle (inlined verbatim with the `export` keywords stripped).
+//
+// recommend(ctx, model, config) -> [{ tagId, name, p, score, reasons[] }]
+//   ctx = { tags:[id], performers:[id], studio:id|null, date?, title?, details?,
+//           performerInfo?: { [id]: { name, gender, birthdate, hair_color, ethnicity, tags:[id] } } }
+//         performerInfo is optional live data (from findScene); when absent the
+//         attributes stored in the model at build time are used.
+//   model = count tables from src/indexer.mjs (see there for the layout)
+//   config = the `scoring` block of config.json (or the whole config)
+//
+// METHOD - naive Bayes in log-odds space with hierarchical shrinkage.
+//
+//   logit P(c | scene) ~= logit P(c) + sum_e  w_e * D_e(c)
+//
+//   D_e(c) = logit P^(c | e) - logit P(c)     the log-odds shift evidence e gives tag c
+//   P^(c | e) = (count(c,e) + m * p0) / (n(e) + m)
+//            Beta-posterior mean of the conditional: count(c,e) scenes with both
+//            out of n(e) scenes with e, shrunk toward p0 with m pseudo-scenes.
+//            Sparse evidence (n small) collapses to p0 instead of exploding.
+//
+// Evidence and what each shrinks toward (p0):
+//   tag co-occurrence   P^(c | t)             -> global prior
+//   studio              P^(c | s)             -> global prior
+//   cast composition    P^(c | genders)       -> global prior   e.g. "F,F", "F,TF"
+//   year                P^(c | year)          -> global prior   taxonomy / library drift
+//   performer attribute P^(c | hair=red ...)  -> global prior   per performer on the scene
+//   performer           P^(c | p)             -> the attribute prediction for p
+//   performer @ date    P^(c | p, ~year)      -> the performer's all-time estimate
+//                       (kernel-weighted year bins, w(y) = 2^(-|Y-y|/halfLife))
+//   performer combos    P^(c | p1..pk), k=2..5 -> what the members and every
+//                       smaller sub-combination already predict
+//   performer x studio  P^(c | p,s)           -> what p and s already predict
+// The last four are corrections on top of their parents, so evidence is not
+// double-counted and a joint table only contributes what the joint data adds.
+//
+// Weights w_e (config.weights) dampen the independence assumption; they are
+// tuned by eval.mjs against held-out tags, not set by hand. Output p is
+// sigmoid(logit) - an (over-confident but monotone) probability that the tag
+// belongs on the scene, which is what the UI's confidence tiers are cut on.
+
+export const GENDER_CODE = { FEMALE: 'F', MALE: 'M', TRANSGENDER_FEMALE: 'TF', TRANSGENDER_MALE: 'TM', INTERSEX: 'I', NON_BINARY: 'NB' };
+const CODE_WORD = { F: 'female', M: 'male', TF: 'trans', TM: 'trans male', I: 'intersex', NB: 'non-binary', '?': 'unknown-gender' };
+const TIMES = '×';
+
+export function logit(p) { return Math.log(p / (1 - p)); }
+export function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+export function clampP(p) { return Math.min(1 - 1e-6, Math.max(1e-6, p)); }
+export function shrunk(count, n, p0, m) { return (count + m * p0) / (n + m); }
+export function comboKey(ids) { return ids.map(String).sort((a, b) => Number(a) - Number(b)).join('|'); }
+const round3 = (x) => Math.round(x * 1000) / 1000;
+
+// Performer age at the scene date, bucketed. null when either date is missing.
+export function ageBand(birthdate, date) {
+  if (!birthdate || !date) return null;
+  const b = new Date(String(birthdate).slice(0, 10));
+  const d = new Date(String(date).slice(0, 10));
+  if (Number.isNaN(b.getTime()) || Number.isNaN(d.getTime())) return null;
+  let age = d.getUTCFullYear() - b.getUTCFullYear();
+  const md = d.getUTCMonth() - b.getUTCMonth();
+  if (md < 0 || (md === 0 && d.getUTCDate() < b.getUTCDate())) age--;
+  if (age < 18 || age > 80) return null;
+  if (age <= 21) return '18-21';
+  if (age <= 25) return '22-25';
+  if (age <= 29) return '26-29';
+  if (age <= 34) return '30-34';
+  if (age <= 39) return '35-39';
+  if (age <= 49) return '40-49';
+  return '50+';
+}
+
+const normAttr = (s) => { const v = s == null ? '' : String(s).trim().toLowerCase(); return v || null; };
+
+// Static attribute evidence keys of a performer (age is per scene, added by the caller).
+export function performerAttrKeys(info, tagIndex) {
+  const keys = [];
+  if (info.gender && GENDER_CODE[info.gender]) keys.push('g:' + GENDER_CODE[info.gender]);
+  const h = normAttr(info.hair_color); if (h) keys.push('hair:' + h);
+  const e = normAttr(info.ethnicity); if (e) keys.push('eth:' + e);
+  for (const t of info.tags || []) {
+    const ci = tagIndex.get(String(typeof t === 'object' ? t.id : t));
+    if (ci != null) keys.push('ptag:' + ci);
+  }
+  return keys;
+}
+
+// Cast composition key from gender codes, e.g. "F,F" or "F,TF"; null with no cast.
+export function compositionKey(codes) {
+  if (!codes.length) return null;
+  if (codes.length > 6) return 'many';
+  return codes.map((c) => c || '?').sort().join(',');
+}
+
+// Performers considered for combination tables: at most `max`, preferring the
+// ones with the most library history (ties keep scene order). Same rule at
+// build time (sceneCount = pre-pass counts) and at scoring time (model.perf[p].n).
+export function comboPerformers(ids, sceneCount, max) {
+  if (ids.length <= max) return ids.slice();
+  return ids
+    .map((id, i) => [id, sceneCount(id) || 0, i])
+    .sort((a, b) => b[1] - a[1] || a[2] - b[2])
+    .slice(0, max)
+    .map((x) => x[0]);
+}
+
+function attrLabel(key, model) {
+  const i = key.indexOf(':');
+  const k = key.slice(0, i), v = key.slice(i + 1);
+  if (k === 'g') return CODE_WORD[v] ? CODE_WORD[v] + ' performer' : key;
+  if (k === 'hair') return v + ' hair';
+  if (k === 'eth') return v;
+  if (k === 'age') return 'age ' + v;
+  if (k === 'ptag') return 'performer tag "' + (model.names[Number(v)] || v) + '"';
+  return key;
+}
+function compLabel(key) {
+  if (key === 'many') return 'large cast';
+  const counts = {};
+  for (const c of key.split(',')) counts[c] = (counts[c] || 0) + 1;
+  return 'cast: ' + Object.entries(counts).map(([c, n]) => `${n} ${CODE_WORD[c] || c}`).join(' + ');
+}
+const fmtLift = (x) => (x >= 10 ? String(Math.round(x)) : (Math.round(x * 10) / 10).toFixed(1));
+
+// stash tag id -> dense index (cached on the model object).
+export function tagIndexOf(model) {
+  if (!model._idx) {
+    const m = new Map();
+    model.tags.forEach((id, i) => m.set(String(id), i));
+    model._idx = m;
+  }
+  return model._idx;
+}
+// Flat tables are [c0, n0, c1, n1, ...]; year bins are [nYear, c0, n0, ...].
+function flatGet(flat, ci, start) {
+  for (let i = start; i < flat.length; i += 2) if (flat[i] === ci) return flat[i + 1];
+  return 0;
+}
+function tokenize(s) {
+  return new Set(String(s).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+}
+function popcount(m) { let c = 0; while (m) { c += m & 1; m >>= 1; } return c; }
+
+export function recommend(ctx, model, config) {
+  const S = config.scoring || config;
+  const W = S.weights || {};
+  const w = (k) => (W[k] == null ? 1 : W[k]);
+  const idx = tagIndexOf(model);
+  const N = model.N;
+  const base = model.base;
+  const prior = (c) => clampP(base[c] / N);
+  const lp = (c) => logit(prior(c));
+  const deltaOf = (count, n, c, m) => logit(clampP(shrunk(count, n, prior(c), m))) - lp(c);
+
+  const existing = new Set();
+  for (const t of ctx.tags || []) { const ci = idx.get(String(t)); if (ci != null) existing.add(ci); }
+  const performers = (ctx.performers || []).map(String);
+  const studio = ctx.studio != null && ctx.studio !== '' ? String(ctx.studio) : null;
+  const date = ctx.date ? String(ctx.date) : null;
+  const year = date && /^\d{4}/.test(date) ? Number(date.slice(0, 4)) : null;
+
+  const cand = new Map(); // ci -> { d: sum of weighted deltas, r: [[delta, label], ...] }
+  const add = (c, delta, label) => {
+    if (!delta || existing.has(c)) return;
+    let x = cand.get(c);
+    if (!x) { x = { d: 0, r: [] }; cand.set(c, x); }
+    x.d += delta;
+    if (label && delta > 0) x.r.push([delta, label]);
+  };
+
+  // --- tag co-occurrence ---------------------------------------------------
+  const wTag = w('tag');
+  if (wTag) for (const t of existing) {
+    const flat = model.cooc[t]; if (!flat) continue;
+    const n = base[t]; const tName = model.names[t];
+    for (let i = 0; i < flat.length; i += 2) {
+      const c = flat[i]; if (existing.has(c)) continue;
+      const d = deltaOf(flat[i + 1], n, c, S.mTag);
+      if (d > 0) add(c, wTag * d, `with "${tName}"`);
+    }
+  }
+
+  // --- studio ---------------------------------------------------------------
+  const studioDelta = new Map(); // unweighted, reused by the performer x studio correction
+  const wStudio = w('studio');
+  if (studio && wStudio && model.studio[studio]) {
+    const tb = model.studio[studio]; const sName = (model.studioNames && model.studioNames[studio]) || studio;
+    for (let i = 0; i < tb.t.length; i += 2) {
+      const c = tb.t[i]; if (existing.has(c)) continue;
+      const d = deltaOf(tb.t[i + 1], tb.n, c, S.mStudio);
+      if (d > 0) { studioDelta.set(c, d); add(c, wStudio * d, `studio "${sName}"`); }
+    }
+  }
+
+  // --- performers: attributes first, then the performer's own history as a correction
+  const perfInfo = (p) => {
+    const live = ctx.performerInfo && ctx.performerInfo[p];
+    const mp = model.perf[p];
+    const info = { name: (live && live.name) || (model.perfNames && model.perfNames[p]) || p, keys: [], gcode: null, birthdate: null };
+    if (live) {
+      info.keys = performerAttrKeys(live, idx);
+      info.gcode = (live.gender && GENDER_CODE[live.gender]) || null;
+      info.birthdate = live.birthdate || null;
+    } else if (mp) {
+      info.keys = mp.a || [];
+      const g = info.keys.find((k) => k.startsWith('g:'));
+      info.gcode = g ? g.slice(2) : null;
+      info.birthdate = mp.b || null;
+    }
+    return info;
+  };
+  const infos = performers.map(perfInfo);
+  const perfContrib = []; // per performer: Map c -> weighted contribution (attributes + correction)
+  const wAttr = w('attr'); const wPerf = w('performer');
+  const lookback = S.maxLookbackYears || 12;
+  const binK = model.perfYearK || 8;
+  for (let pi = 0; pi < performers.length; pi++) {
+    const p = performers[pi]; const info = infos[pi];
+    const keys = info.keys.slice();
+    const ab = ageBand(info.birthdate, date); if (ab) keys.push('age:' + ab);
+    // A performer's attributes describe one person, not independent evidence:
+    // aggregate their shifts per candidate (S.attrAgg: sum | mean | max).
+    const attrAcc = new Map(); // c -> { s, n, mx, label }
+    if (wAttr) for (const k of keys) {
+      const tb = model.attr[k]; if (!tb) continue;
+      for (let i = 0; i < tb.t.length; i += 2) {
+        const c = tb.t[i]; if (existing.has(c)) continue;
+        const d = deltaOf(tb.t[i + 1], tb.n, c, S.mAttr);
+        if (d <= 0) continue;
+        let x = attrAcc.get(c);
+        if (!x) { x = { s: 0, n: 0, mx: 0, label: '' }; attrAcc.set(c, x); }
+        x.s += d; x.n++;
+        if (d > x.mx) { x.mx = d; x.label = attrLabel(k, model); }
+      }
+    }
+    const attrAgg = S.attrAgg || 'sum';
+    const attrSum = new Map(); const attrBest = new Map();
+    for (const [c, x] of attrAcc) {
+      attrSum.set(c, attrAgg === 'max' ? x.mx : attrAgg === 'mean' ? x.s / x.n : x.s);
+      attrBest.set(c, [x.mx, x.label]);
+    }
+    const contrib = new Map(); const done = new Set();
+    const mp = model.perf[p];
+    if (mp && mp.t && wPerf) {
+      let kern = null; // [[weight, bin], ...] around the scene year
+      if (year && mp.y && S.halfLifeYears > 0) {
+        kern = [];
+        for (const [y, bin] of Object.entries(mp.y)) {
+          const dy = Math.abs(year - Number(y)); if (dy > lookback) continue;
+          kern.push([Math.pow(2, -dy / S.halfLifeYears), bin]);
+        }
+        if (!kern.length) kern = null;
+      }
+      const flat = mp.t;
+      for (let i = 0; i < flat.length; i += 2) {
+        const c = flat[i]; if (existing.has(c)) continue;
+        const a = attrSum.get(c) || 0;
+        const basep = lp(c) + wAttr * a; // what the attributes already say
+        let pe = shrunk(flat[i + 1], mp.n, sigmoid(basep), S.mPerf);
+        let usedYear = false;
+        if (kern) {
+          // Year bins are truncated top-K lists: a missing tag is only "count 0"
+          // when the candidate appears in some window bin or no bin was truncated.
+          let wc = 0, wn = 0, seen = false, complete = true;
+          for (const [kw, bin] of kern) {
+            wn += kw * bin[0];
+            const cnt = flatGet(bin, c, 1); if (cnt) seen = true; wc += kw * cnt;
+            if ((bin.length - 1) / 2 >= binK) complete = false;
+          }
+          if (wn > 0 && (seen || complete)) { pe = shrunk(wc, wn, pe, S.mYear); usedYear = true; }
+        }
+        const d = logit(clampP(pe)) - basep; // correction beyond the attributes
+        contrib.set(c, wAttr * a + wPerf * d); done.add(c);
+        add(c, wPerf * d, `performer "${info.name}"` + (usedYear ? ` ~${year}` : ''));
+        if (a) add(c, wAttr * a, attrBest.get(c)[1]);
+      }
+    }
+    for (const [c, a] of attrSum) { if (done.has(c)) continue; contrib.set(c, wAttr * a); add(c, wAttr * a, attrBest.get(c)[1]); }
+    perfContrib.push(contrib);
+  }
+
+  // --- cast composition -------------------------------------------------------
+  if (performers.length && model.comp && w('comp')) {
+    const key = compositionKey(infos.map((i) => i.gcode));
+    const tb = key && model.comp[key];
+    if (tb) for (let i = 0; i < tb.t.length; i += 2) {
+      const c = tb.t[i]; if (existing.has(c)) continue;
+      const d = deltaOf(tb.t[i + 1], tb.n, c, S.mComp);
+      if (d > 0) add(c, w('comp') * d, compLabel(key));
+    }
+  }
+
+  // --- year (library / taxonomy drift) -------------------------------------
+  if (year && model.year && model.year[String(year)] && w('year')) {
+    const tb = model.year[String(year)];
+    for (let i = 0; i < tb.t.length; i += 2) {
+      const c = tb.t[i]; if (existing.has(c)) continue;
+      const d = deltaOf(tb.t[i + 1], tb.n, c, S.mYearBase);
+      if (d > 0) add(c, w('year') * d, `year ${year}`);
+    }
+  }
+
+  // --- performer combinations (orders 2..k): each a correction beyond its
+  // members and all of its smaller sub-combinations, applied smallest first.
+  if (performers.length >= 2 && model.combo && w('combo')) {
+    const maxOrder = model.comboMaxOrder || 5;
+    const chosen = comboPerformers(performers, (id) => (model.perf[id] ? model.perf[id].n : 0), maxOrder);
+    const ci = chosen.map((id) => performers.indexOf(id));
+    const n = chosen.length;
+    const corr = new Map(); // mask -> Map c -> weighted correction
+    const masks = [];
+    for (let m = 1; m < 1 << n; m++) if (popcount(m) >= 2) masks.push(m);
+    masks.sort((a, b) => popcount(a) - popcount(b));
+    for (const m of masks) {
+      const members = []; for (let b = 0; b < n; b++) if (m & (1 << b)) members.push(b);
+      const tb = model.combo[comboKey(members.map((b) => chosen[b]))]; if (!tb) continue;
+      const mine = new Map();
+      const label = members.map((b) => infos[ci[b]].name).join(' + ') + ' together';
+      for (let k = 0; k < tb.t.length; k += 2) {
+        const c = tb.t[k]; if (existing.has(c)) continue;
+        let basep = lp(c);
+        for (const b of members) basep += perfContrib[ci[b]].get(c) || 0;
+        for (let s = (m - 1) & m; s > 0; s = (s - 1) & m) { // proper sub-masks
+          const sc = corr.get(s); if (sc) basep += sc.get(c) || 0;
+        }
+        const d = w('combo') * (logit(clampP(shrunk(tb.t[k + 1], tb.n, sigmoid(basep), S.mCombo))) - basep);
+        mine.set(c, d);
+        add(c, d, label);
+      }
+      corr.set(m, mine);
+    }
+  }
+
+  // --- performer x studio: correction beyond performer + studio -------------
+  if (studio && performers.length && model.ps && w('perfStudio')) {
+    const sName = (model.studioNames && model.studioNames[studio]) || studio;
+    for (let i = 0; i < performers.length; i++) {
+      const tb = model.ps[performers[i] + '|' + studio]; if (!tb) continue;
+      for (let k = 0; k < tb.t.length; k += 2) {
+        const c = tb.t[k]; if (existing.has(c)) continue;
+        const basep = lp(c) + (perfContrib[i].get(c) || 0) + wStudio * (studioDelta.get(c) || 0);
+        const d = logit(clampP(shrunk(tb.t[k + 1], tb.n, sigmoid(basep), S.mPerfStudio))) - basep;
+        add(c, w('perfStudio') * d, `${infos[i].name} @ "${sName}"`);
+      }
+    }
+  }
+
+  // --- tag hierarchy: parents of existing tags (fixed bonus, not statistical)
+  if (model.hier && w('hierarchy') && S.hierarchyBonus) {
+    for (const t of existing) {
+      const h = model.hier[t]; if (!h || !h.p) continue;
+      for (const c of h.p) add(c, w('hierarchy') * S.hierarchyBonus, `parent of "${model.names[t]}"`);
+    }
+  }
+
+  // --- optional text: title/details words shared with candidate tag names ----
+  if (S.useTextSignal && w('text') && S.textBonus && (ctx.title || ctx.details)) {
+    const tokens = tokenize(`${ctx.title || ''} ${ctx.details || ''}`);
+    for (const c of [...cand.keys()]) {
+      let ov = 0;
+      for (const tk of tokenize(model.names[c] || '')) if (tokens.has(tk)) ov++;
+      if (ov) add(c, w('text') * S.textBonus * ov, 'matches title');
+    }
+  }
+
+  // --- combine -------------------------------------------------------------
+  // p is Platt-calibrated when S.calibration = {a, b} is present (fitted by
+  // eval.mjs against held-out tags); `logit` is always the raw naive-Bayes value.
+  const byEvidence = S.rankBy === 'evidence';
+  const cal = S.calibration;
+  const out = [];
+  for (const [c, x] of cand) {
+    if (x.d <= 0) continue; // net evidence against (or none): never show
+    const lg = lp(c) + x.d;
+    x.r.sort((a, b) => b[0] - a[0]);
+    out.push({
+      tagId: String(model.tags[c]),
+      name: model.names[c],
+      p: round3(sigmoid(cal ? cal.a * lg + cal.b : lg)),
+      logit: round3(lg),
+      score: round3(x.d),
+      reasons: x.r.slice(0, 3).map(([d, label]) => `${label} ${TIMES}${fmtLift(Math.exp(d))}`),
+      _k: byEvidence ? x.d : lg,
+    });
+  }
+  out.sort((a, b) => b._k - a._k || a.name.localeCompare(b.name));
+  return out.slice(0, S.topN || 15).map(({ _k, ...r }) => r);
+}

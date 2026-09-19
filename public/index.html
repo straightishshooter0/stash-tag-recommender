@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tag recommender - verification</title>
+<style>
+  body { font: 14px system-ui, sans-serif; background: #15151a; color: #e6e6ea; margin: 0; padding: 24px; max-width: 900px; }
+  h1 { font-size: 18px; }
+  label { display: block; margin: 8px 0 2px; color: #8b8b96; font-size: 12px; }
+  input { width: 100%; box-sizing: border-box; background: #1d1d24; color: #e6e6ea; border: 1px solid #33333f; border-radius: 6px; padding: 6px 8px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  button { margin-top: 12px; background: #4c6ef5; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+  td, th { text-align: left; padding: 6px 8px; border-bottom: 1px solid #2c2c36; vertical-align: top; }
+  .chip { display: inline-block; padding: 3px 8px; border-radius: 6px; border: 1px solid #33333f; border-left-width: 3px; }
+  .high { background: #1c3a26; border-color: #2f7d45; color: #b8f0c8; }
+  .med { background: #3a2f1c; border-color: #8a6d2f; color: #f0d9a8; }
+  .low { background: #232a3a; border-color: #3d4b66; color: #aab8d0; }
+  .why { color: #8b8b96; font-size: 12px; }
+  pre { color: #8b8b96; font-size: 12px; white-space: pre-wrap; }
+</style>
+<h1>Tag recommender - verification (read-only)</h1>
+<label>Scene id (live lookup)</label><input id="sceneId" placeholder="e.g. 86265">
+<div class="row">
+  <div><label>Tags (ids or names, comma-separated)</label><input id="tags"></div>
+  <div><label>Performers (ids or names)</label><input id="performers"></div>
+  <div><label>Studio (id or name)</label><input id="studio"></div>
+  <div><label>Date (YYYY-MM-DD, overrides the scene's date)</label><input id="date"></div>
+</div>
+<button id="go">Recommend</button>
+<pre id="ctx"></pre>
+<table id="out"></table>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const tier = (p) => (p >= 0.5 ? 'high' : p >= 0.2 ? 'med' : 'low');
+  $('go').onclick = async () => {
+    const body = { sceneId: $('sceneId').value, tags: $('tags').value, performers: $('performers').value, studio: $('studio').value, date: $('date').value };
+    const r = await fetch('/recommend', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (j.error) { $('ctx').textContent = 'error: ' + j.error; $('out').innerHTML = ''; return; }
+    $('ctx').textContent = `context: ${j.context.tags.length} tags, ${j.context.performers.length} performers, studio ${j.context.studio || '-'}, date ${j.context.date || '-'}  (${j.ms} ms)`;
+    $('out').innerHTML = '<tr><th>p</th><th>tag</th><th>why</th></tr>' + j.results.map((x) => `<tr><td>${Math.round(x.p * 100)}%</td><td><span class="chip ${tier(x.p)}">${x.name}</span></td><td class="why">${x.reasons.join(' &middot; ')}</td></tr>`).join('');
+  };
+</script>

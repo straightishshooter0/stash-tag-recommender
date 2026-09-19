@@ -1,0 +1,12 @@
+name: tag-recommender
+description: >-
+  Suggests tags while editing a scene, from association statistics mined
+  read-only from the local library (naive-Bayes log-odds over co-occurrence,
+  performer, cast and studio evidence; no generative AI). Run
+  `node build/index.mjs` first to generate dist/.
+
+ui:
+  javascript:
+    - "dist/recommender.js"
+  css:
+    - "style.css"

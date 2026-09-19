@@ -1,0 +1,233 @@
+// Builds the model (count tables) from the cached raw pull. Pure and synchronous
+// so eval.mjs can rebuild it on a training fold. Everything stored is a count:
+// for each evidence key, n = #scenes carrying it and, for its most informative
+// tags, count = #those scenes that also carry the tag. All estimation happens at
+// scoring time (src/recommend.mjs), so hyper-parameters tune without a rebuild.
+//
+// Model layout (tag ids are DENSE indices into `tags`; flat tables are
+// [c0, count0, c1, count1, ...]):
+//   { v, N, tags:[stashId], names:[..], base:[count],
+//     cooc:  { [ci]: flat }                       n = base[ci]
+//     studio:{ [sid]: { n, t: flat } }
+//     perf:  { [pid]: { n, t?: flat, y?: { [year]: [nYear, ...flat] }, a?: [attrKey], b?: birthdate } }
+//     attr:  { [key]: { n, t } }                  g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
+//     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
+//     year:  { [year]: { n, t } }
+//     combo: { "p1|p2[|p3..]": { n, t } }         orders 2..comboMaxOrder, bounded per order
+//     ps:    { "p|s": { n, t } }                  bounded by perfStudioMinScenes / maxPerfStudios
+//     hier:  { [ci]: { p: [ci], c: [ci] } }
+//     comboMaxOrder, perfNames, studioNames }
+//
+// Population: only scenes carrying at least one tag (config.build.requireTags).
+// An untagged scene says nothing about which tags apply, so priors and
+// conditionals are estimated over the tagged library.
+
+import { GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, shrunk, logit, clampP } from './recommend.mjs';
+
+class Tbl {
+  constructor() { this.n = 0; this.c = new Map(); }
+  bump(tids) { this.n++; for (const t of tids) this.c.set(t, (this.c.get(t) || 0) + 1); }
+}
+const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
+
+const DEFAULT_TOPK = { cooc: 40, perf: 20, perfYear: 12, studio: 40, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
+
+export function buildArtifacts(raw, config) {
+  const B = config.build || {};
+  const K = Object.assign({}, DEFAULT_TOPK, B.topK || {});
+  const minCount = B.minCount ?? 2;
+  const mSel = B.mSelect ?? 10;
+  const maxOrder = B.comboMaxOrder ?? 5;
+  const comboCaps = Object.assign({}, DEFAULT_COMBO_CAPS, B.comboCaps || {});
+
+  // Dense tag index.
+  const tagRows = [...raw.tags].sort((a, b) => Number(a.id) - Number(b.id));
+  const idx = new Map();
+  tagRows.forEach((t, i) => idx.set(String(t.id), i));
+  const T = tagRows.length;
+  const names = tagRows.map((t) => t.name);
+  const base = new Array(T).fill(0);
+
+  // Performer attributes (static per performer; age is per scene).
+  const perfById = new Map();
+  const staticKeys = new Map();
+  const gcode = new Map();
+  for (const p of raw.performers) {
+    const id = String(p.id);
+    perfById.set(id, p);
+    staticKeys.set(id, performerAttrKeys(p, idx));
+    gcode.set(id, GENDER_CODE[p.gender] || null);
+  }
+
+  // Pre-pass: tagged-scene count per performer (used to pick combo members on big casts).
+  const requireTags = B.requireTags !== false;
+  const perfSceneCount = new Map();
+  for (const row of raw.scenes) {
+    if (requireTags && !(row[4] || []).some((t) => idx.has(String(t)))) continue;
+    for (const p of row[3] || []) perfSceneCount.set(String(p), (perfSceneCount.get(String(p)) || 0) + 1);
+  }
+
+  const cooc = new Map(); // a*T+b -> count (a<b)
+  const studio = new Map(), perf = new Map(), attr = new Map(), comp = new Map(), year = new Map(), combo = new Map(), ps = new Map();
+  const perfYear = new Map(); // pid -> Map(year -> Tbl)
+  let N = 0;
+
+  for (const row of raw.scenes) {
+    const [, date, sid, pidsRaw, tidsRaw] = row;
+    const seen = new Set(); const tids = [];
+    for (const t of tidsRaw || []) { const ci = idx.get(String(t)); if (ci != null && !seen.has(ci)) { seen.add(ci); tids.push(ci); } }
+    if (!tids.length && requireTags) continue;
+    N++;
+    tids.sort((a, b) => a - b);
+    for (const c of tids) base[c]++;
+    for (let i = 0; i < tids.length; i++) for (let j = i + 1; j < tids.length; j++) {
+      const key = tids[i] * T + tids[j];
+      cooc.set(key, (cooc.get(key) || 0) + 1);
+    }
+    const y = date && /^\d{4}/.test(String(date)) ? String(date).slice(0, 4) : null;
+    const s = sid != null ? String(sid) : null;
+    if (s) tbl(studio, s).bump(tids);
+    if (y) tbl(year, y).bump(tids);
+    const P = []; const pseen = new Set();
+    for (const p of pidsRaw || []) { const id = String(p); if (!pseen.has(id)) { pseen.add(id); P.push(id); } }
+    for (const p of P) {
+      tbl(perf, p).bump(tids);
+      if (y) { let by = perfYear.get(p); if (!by) { by = new Map(); perfYear.set(p, by); } tbl(by, y).bump(tids); }
+      for (const k of staticKeys.get(p) || []) tbl(attr, k).bump(tids);
+      const pr = perfById.get(p);
+      const ab = ageBand(pr && pr.birthdate, date); if (ab) tbl(attr, 'age:' + ab).bump(tids);
+      if (s) tbl(ps, p + '|' + s).bump(tids);
+    }
+    if (P.length) { const ck = compositionKey(P.map((p) => gcode.get(p) || null)); if (ck) tbl(comp, ck).bump(tids); }
+    if (P.length >= 2) {
+      const chosen = comboPerformers(P, (id) => perfSceneCount.get(id), maxOrder);
+      const n = chosen.length;
+      for (let m = 1; m < 1 << n; m++) {
+        const members = []; for (let b = 0; b < n; b++) if (m & (1 << b)) members.push(chosen[b]);
+        if (members.length >= 2) tbl(combo, comboKey(members)).bump(tids);
+      }
+    }
+  }
+
+  // Selection: keep each table's top-K tags by shrunk log-odds shift (a fixed
+  // build-time m; the scoring-time m is tuned separately), count >= minCount.
+  const prior = (c) => clampP(base[c] / N);
+  const delta = (count, n, c) => logit(clampP(shrunk(count, n, prior(c), mSel))) - logit(prior(c));
+  function select(t, k) {
+    const scored = [];
+    for (const [c, count] of t.c) {
+      if (count < minCount) continue;
+      const d = delta(count, t.n, c);
+      if (d > 0) scored.push([c, count, d]);
+    }
+    scored.sort((a, b) => b[2] - a[2] || a[0] - b[0]);
+    const top = scored.slice(0, k);
+    const flat = [];
+    for (const [c, count] of top) flat.push(c, count);
+    return { flat, best: top.length ? top[0][2] : 0 };
+  }
+  // Year bins never generate candidates; they only re-estimate a performer's
+  // all-time entries, so keep the counts that matter most (largest first).
+  function selectByCount(t, k) {
+    const top = [...t.c].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, k);
+    const flat = [];
+    for (const [c, count] of top) flat.push(c, count);
+    return flat;
+  }
+  const selectMap = (map, k, minN = 1) => {
+    const out = {};
+    for (const [key, t] of map) { if (t.n < minN) continue; const s = select(t, k); if (s.flat.length) out[key] = { n: t.n, t: s.flat }; }
+    return out;
+  };
+  const selectBounded = (map, k, minN, capOf) => {
+    const groups = new Map(); // order -> entries
+    for (const [key, t] of map) {
+      if (t.n < minN) continue;
+      const s = select(t, k); if (!s.flat.length) continue;
+      const order = key.split('|').length;
+      if (!groups.has(order)) groups.set(order, []);
+      groups.get(order).push([key, t.n, s.flat, s.best]);
+    }
+    const out = {}; const perOrder = {};
+    for (const [order, entries] of groups) {
+      entries.sort((a, b) => b[3] - a[3]);
+      const kept = entries.slice(0, capOf(order));
+      for (const [key, n, flat] of kept) out[key] = { n, t: flat };
+      perOrder[order] = kept.length;
+    }
+    return { out, perOrder };
+  };
+
+  const coocAdj = new Map(); // a -> Tbl (n = base[a])
+  for (const [key, count] of cooc) {
+    const a = Math.floor(key / T), b = key % T;
+    tbl(coocAdj, a).c.set(b, count);
+    tbl(coocAdj, b).c.set(a, count);
+  }
+  const coocOut = {};
+  for (const [a, t] of coocAdj) { t.n = base[a]; const s = select(t, K.cooc); if (s.flat.length) coocOut[a] = s.flat; }
+
+  const perfOut = {};
+  const perfNames = {};
+  for (const [p, t] of perf) {
+    if (t.n < (B.perfMinScenes ?? 1)) continue;
+    const entry = { n: t.n };
+    const s = select(t, K.perf); if (s.flat.length) entry.t = s.flat;
+    const by = perfYear.get(p);
+    if (by) {
+      const yo = {};
+      for (const [y, yt] of by) { if (yt.n < (B.perfYearMinScenes ?? 2)) continue; const ys = selectByCount(yt, K.perfYear); if (ys.length) yo[y] = [yt.n, ...ys]; }
+      if (Object.keys(yo).length) entry.y = yo;
+    }
+    const a = staticKeys.get(p) || []; if (a.length) entry.a = a;
+    const pr = perfById.get(p); if (pr && pr.birthdate) entry.b = String(pr.birthdate).slice(0, 10);
+    perfOut[p] = entry;
+    perfNames[p] = (pr && pr.name) || p;
+  }
+
+  const hier = {};
+  for (const t of tagRows) {
+    const ci = idx.get(String(t.id));
+    const p = (t.parents || []).map((x) => idx.get(String(typeof x === 'object' ? x.id : x))).filter((x) => x != null);
+    const c = (t.children || []).map((x) => idx.get(String(typeof x === 'object' ? x.id : x))).filter((x) => x != null);
+    if (p.length || c.length) hier[ci] = { p, c };
+  }
+
+  const combos = selectBounded(combo, K.combo, B.comboMinScenes ?? 3, (order) => comboCaps[order] ?? 500);
+  const pss = selectBounded(ps, K.perfStudio, B.perfStudioMinScenes ?? 3, () => B.maxPerfStudios ?? 10000);
+
+  const model = {
+    v: 3,
+    N,
+    tags: tagRows.map((t) => String(t.id)),
+    names,
+    base,
+    cooc: coocOut,
+    studio: selectMap(studio, K.studio),
+    perf: perfOut,
+    attr: selectMap(attr, K.attr),
+    comp: selectMap(comp, K.comp),
+    year: selectMap(year, K.year),
+    combo: combos.out,
+    comboMaxOrder: maxOrder,
+    perfYearK: K.perfYear,
+    ps: pss.out,
+    hier,
+    perfNames,
+    studioNames: raw.studioNames || {},
+  };
+  const summary = {
+    scenesTagged: N,
+    scenesTotal: raw.scenes.length,
+    tags: T,
+    performers: Object.keys(perfOut).length,
+    studios: Object.keys(model.studio).length,
+    attrKeys: Object.keys(model.attr).length,
+    compositions: Object.keys(model.comp).length,
+    years: Object.keys(model.year).length,
+    combosByOrder: combos.perOrder,
+    perfStudios: Object.keys(model.ps).length,
+  };
+  return { model, summary };
+}

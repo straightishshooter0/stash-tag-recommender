@@ -1,0 +1,80 @@
+{
+  "endpoint": "http://192.168.55.246:9999/graphql",
+  "perPage": 1000,
+  "pageDelayMs": 50,
+  "dataDir": "data",
+  "distDir": "dist",
+  "serverPort": 8791,
+  "build": {
+    "requireTags": true,
+    "minCount": 2,
+    "mSelect": 10,
+    "perfMinScenes": 1,
+    "perfYearMinScenes": 2,
+    "comboMaxOrder": 5,
+    "comboMinScenes": 3,
+    "comboCaps": {
+      "2": 8000,
+      "3": 3000,
+      "4": 1000,
+      "5": 500
+    },
+    "perfStudioMinScenes": 3,
+    "maxPerfStudios": 10000,
+    "topK": {
+      "cooc": 40,
+      "perf": 20,
+      "perfYear": 12,
+      "studio": 40,
+      "attr": 60,
+      "comp": 60,
+      "year": 60,
+      "combo": 8,
+      "perfStudio": 8
+    }
+  },
+  "scoring": {
+    "mTag": 3,
+    "mPerf": 100,
+    "mYear": 2,
+    "mStudio": 5,
+    "mAttr": 1000,
+    "mComp": 200,
+    "mYearBase": 30,
+    "mCombo": 15,
+    "mPerfStudio": 5,
+    "attrAgg": "mean",
+    "halfLifeYears": 2,
+    "maxLookbackYears": 12,
+    "hierarchyBonus": 1,
+    "textBonus": 0.5,
+    "useTextSignal": false,
+    "rankBy": "posterior",
+    "topN": 15,
+    "weights": {
+      "tag": 0.3,
+      "performer": 0.5,
+      "attr": 0.25,
+      "studio": 1,
+      "comp": 0.25,
+      "year": 0.25,
+      "combo": 0.5,
+      "perfStudio": 1,
+      "hierarchy": 1,
+      "text": 0
+    },
+    "confidence": {
+      "high": 0.4,
+      "medium": 0.15
+    },
+    "calibration": {
+      "a": 0.4838,
+      "b": -1.5132
+    }
+  },
+  "eval": {
+    "seed": 1,
+    "test": 4000,
+    "holdout": 0.5
+  }
+}
