@@ -315,11 +315,21 @@ export function recommend(ctx, model, config) {
   // one female performer, "Brown Hair (Female)" all but rules out "Blonde"
   // (they only co-occur in two-female scenes); a tag that marks an untracked
   // extra performer shows the opposite and pushes back. Learned from counts.
-  // Exactly what the plain tag terms (positive or negative) added for (t, c);
-  // the conditioned tables below correct on top of it.
-  const plainApplied = (t, c) => {
-    const pos = model.cooc[t]; if (pos) { const k = flatGet(pos, c, 0); if (k) { const d = deltaOf(k, base[t], c, S.mTag); if (d > 0) return wTag * d; } }
-    const neg = model.coocNeg && model.coocNeg[t]; if (neg && wTagNeg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? wTagNeg * Math.max(d, -negCap) : 0; }
+  // The RAW naive-Bayes shift of tag t for c (positive from cooc, negative from
+  // coocNeg; unweighted, uncapped). The conditioned tables below measure their
+  // corrections against the raw NB estimate: weights and caps are ranking
+  // policy, not probability, and a correction computed against a weighted
+  // base turns a strong negative into a spurious uplift.
+  const rawTagShift = (t, c) => {
+    const pos = model.cooc[t]; if (pos) { const k = flatGet(pos, c, 0); if (k) { const d = deltaOf(k, base[t], c, S.mTag); if (d > 0) return d; } }
+    const neg = model.coocNeg && model.coocNeg[t]; if (neg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? d : 0; }
+    return 0;
+  };
+  const rawStudioShift = (c) => {
+    if (!studio || !model.studio[studio]) return 0;
+    const tb = model.studio[studio];
+    const k = flatGet(tb.t, c, 0); if (k) { const d = deltaOf(k, tb.n, c, S.mStudio); if (d > 0) return d; }
+    if (tb.neg) for (let i = 0; i < tb.neg.length; i += 2) if (tb.neg[i] === c) { const d = deltaOf(tb.neg[i + 1], tb.n, c, S.mStudio); return d < 0 ? d : 0; }
     return 0;
   };
   const capNeg = S.negCapComp || 6;
@@ -334,12 +344,38 @@ export function recommend(ctx, model, config) {
       const tb = model.st[studio][t]; if (!tb) continue;
       for (let i = 0; i < tb.t.length; i += 2) {
         const c = tb.t[i]; if (existing.has(c)) continue;
-        const basep = lp(c) + plainApplied(t, c) + wStudio * (studioDelta.get(c) || 0);
+        const basep = lp(c) + rawTagShift(t, c) + rawStudioShift(c);
         let d = logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mStudioTag))) - basep;
         d = Math.max(d, -capNeg);
         add(c, wStudioTag * d, `${d > 0 ? 'with' : 'rarely with'} "${model.names[t]}" at "${sName}"`);
       }
     }
+  }
+
+  // --- tag pairs: what two existing tags say TOGETHER beyond their separate
+  // shifts (uplift or suppression). E.g. tags that are individually mild but
+  // decisive jointly, or a tag that re-admits something another tag rules out.
+  // Pair corrections overlap (pairs sharing a tag re-explain the same
+  // interaction), so per candidate either sum them (S.tagPairAgg = 'sum') or
+  // keep only the strongest one ('max', default).
+  const wTagPair = w('tagPair');
+  if (wTagPair && model.tp && existing.size >= 2) {
+    const ex = [...existing].sort((a, b) => a - b);
+    const best = new Map(); // c -> [d, label] with the largest |d|
+    const sumAgg = S.tagPairAgg === 'sum';
+    for (let i = 0; i < ex.length; i++) for (let j = i + 1; j < ex.length; j++) {
+      const tb = model.tp[ex[i] + '|' + ex[j]]; if (!tb) continue;
+      for (let k = 0; k < tb.t.length; k += 2) {
+        const c = tb.t[k]; if (existing.has(c)) continue;
+        const basep = lp(c) + rawTagShift(ex[i], c) + rawTagShift(ex[j], c);
+        let d = logit(clampP(shrunk(tb.t[k + 1], tb.n, sigmoid(basep), S.mTagPair))) - basep;
+        d = Math.max(d, -capNeg);
+        const label = `${d > 0 ? 'with' : 'rarely with'} "${model.names[ex[i]]}" + "${model.names[ex[j]]}"`;
+        if (sumAgg) add(c, wTagPair * d, label);
+        else { const b = best.get(c); if (!b || Math.abs(d) > Math.abs(b[0])) best.set(c, [d, label]); }
+      }
+    }
+    if (!sumAgg) for (const [c, [d, label]] of best) add(c, wTagPair * d, label);
   }
 
   const wTagComp = w('tagComp');
@@ -348,7 +384,7 @@ export function recommend(ctx, model, config) {
       const tb = model.cc[compKey][t]; if (!tb) continue;
       for (let i = 0; i < tb.t.length; i += 2) {
         const c = tb.t[i]; if (existing.has(c)) continue;
-        const basep = lp(c) + plainApplied(t, c);
+        const basep = lp(c) + rawTagShift(t, c);
         let d = logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mTagComp))) - basep;
         d = Math.max(d, -capNeg);
         add(c, wTagComp * d, `${d > 0 ? 'with' : 'rarely with'} "${model.names[t]}" given ${compLabel(compKey)}`);

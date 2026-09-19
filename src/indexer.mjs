@@ -15,6 +15,7 @@
 //     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
 //     cc:    { [compKey]: { [ci]: { n, t } } }    co-occurrence of ci given the cast (corrections)
 //     st:    { [sid]: { [ci]: { n, t } } }        co-occurrence of ci given the studio (corrections)
+//     tp:    { "a|b": { n, t } }                  co-occurrence given BOTH tags a and b (corrections)
 //     year:  { [year]: { n, t } }
 //     combo: { "p1|p2[|p3..]": { n, t } }         orders 2..comboMaxOrder, bounded per order
 //     ps:    { "p|s": { n, t } }                  bounded by perfStudioMinScenes / maxPerfStudios
@@ -33,7 +34,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 20, studioTag: 12, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -278,6 +279,50 @@ export function buildArtifacts(raw, config) {
   }
   const ccSummary = cc._summary; delete cc._summary;
 
+  // Tag pair: for well-supported pairs (a, b) on a scene, the tags whose rate
+  // given both differs from what the two single-tag shifts predict. This is
+  // the tag-combination interaction (uplift or suppression beyond the sum).
+  // Second pass over scenes restricted to qualifying pairs keeps memory sane.
+  const tp = {};
+  let tpCount = 0;
+  {
+    const minPairN = B.minTagPairN ?? 30;
+    const qualifying = new Set();
+    for (const [key, count] of cooc) if (count >= minPairN) qualifying.add(key);
+    const tpAcc = new Map(); // a*T+b -> Tbl
+    if (qualifying.size) for (const row of raw.scenes) {
+      const seen = new Set(); const tids = [];
+      for (const t of row[4] || []) { const ci = idx.get(String(t)); if (ci != null && !seen.has(ci)) { seen.add(ci); tids.push(ci); } }
+      if (tids.length < 2) continue;
+      tids.sort((a, b) => a - b);
+      for (let i = 0; i < tids.length; i++) for (let j = i + 1; j < tids.length; j++) {
+        const key = tids[i] * T + tids[j];
+        if (qualifying.has(key)) tbl(tpAcc, key).bump(tids);
+      }
+    }
+    const shiftOf = (t, c) => logit(clampP(shrunk((coocAdj.get(t) || { c: new Map() }).c.get(c) || 0, base[t], prior(c), mSel))) - logit(prior(c));
+    const entries = [];
+    for (const [key, t] of tpAcc) {
+      const a = Math.floor(key / T), b = key % T;
+      const scored = [];
+      for (let c = 0; c < T; c++) {
+        if (c === a || c === b) continue;
+        const countP = t.c.get(c) || 0;
+        if (countP === 0 && t.n * prior(c) < (B.minExpectedNeg ?? 5)) continue;
+        if (countP > 0 && countP < minCount) continue;
+        const pNb = clampP(1 / (1 + Math.exp(-(logit(prior(c)) + shiftOf(a, c) + shiftOf(b, c)))));
+        const corr = logit(clampP(shrunk(countP, t.n, pNb, mSel))) - logit(pNb);
+        if (Math.abs(corr) < 0.3) continue;
+        scored.push([c, countP, prior(c) * Math.min(Math.abs(corr), capSel), corr < 0]);
+      }
+      if (!scored.length) continue;
+      const flat = topSplit(scored, K.tagPair);
+      entries.push([a + '|' + b, t.n, flat, Math.max(...scored.map((x) => x[2]))]);
+    }
+    entries.sort((x, y) => y[3] - x[3]);
+    for (const [key, n, flat] of entries.slice(0, B.maxTagPairTables ?? 20000)) { tp[key] = { n, t: flat }; tpCount++; }
+  }
+
   // Studio x tag: same construction as cc, conditioning on the studio; the
   // correction is measured against studio-shift + tag-shift (the NB parts).
   const st = {};
@@ -348,6 +393,7 @@ export function buildArtifacts(raw, config) {
     hier,
     cc,
     st,
+    tp,
     perfNames,
     studioNames: raw.studioNames || {},
   };
@@ -364,6 +410,7 @@ export function buildArtifacts(raw, config) {
     perfStudios: Object.keys(model.ps).length,
     compCoocTables: ccSummary,
     studioTagTables: stCount,
+    tagPairTables: tpCount,
   };
   return { model, summary };
 }

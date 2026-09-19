@@ -45,14 +45,15 @@ const perfInfoAll = {};
 for (const p of raw.performers) perfInfoAll[String(p.id)] = { name: p.name, gender: p.gender, birthdate: p.birthdate, hair_color: p.hair_color, ethnicity: p.ethnicity, tags: p.tags || [] };
 
 // --- fold --------------------------------------------------------------------
-const eligible = raw.scenes.filter((r) => new Set((r[4] || []).filter((t) => tagSet.has(String(t)))).size >= 2);
+const minTags = Math.max(2, Number(args.minTags ?? E.minTags ?? 2)); // --minTags=N restricts the fold to richer scenes
+const eligible = raw.scenes.filter((r) => new Set((r[4] || []).filter((t) => tagSet.has(String(t)))).size >= minTags);
 shuffle(eligible, mulberry32(seed));
 const test = eligible.slice(0, Math.min(testN, eligible.length));
 const testIds = new Set(test.map((r) => r[0]));
 const trainRaw = Object.assign({}, raw, { scenes: raw.scenes.filter((r) => !testIds.has(r[0])) });
 const tBuild = Date.now();
 const { model, summary } = buildArtifacts(trainRaw, config);
-log(`fold seed=${seed}: ${test.length} test scenes, model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms), combos by order ${JSON.stringify(summary.combosByOrder)}`);
+log(`fold seed=${seed}: ${test.length} test scenes (>= ${minTags} tags), model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms), combos by order ${JSON.stringify(summary.combosByOrder)}`);
 
 const cases = test.map((r, i) => {
   const rng = mulberry32(seed * 1000003 + i);
@@ -91,11 +92,15 @@ const contradicted = (keptIds, cId, minExpected = 5) => {
 };
 
 const BUCKETS = [0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.01];
-function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, contra: 0, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
+// Breakdown by how many tags the scorer could see (kept tags), since 2-3 tag
+// scenes are scored from 1-2 tags and are the hard cases.
+const keptBucket = (k) => (k <= 1 ? '1' : k <= 3 ? '2-3' : k <= 6 ? '4-6' : '7+');
+function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, contra: 0, byKept: {}, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
 function tally(M, held, top, kept) {
   M.n++;
   if (kept) M.contra += top.filter((r) => contradicted(kept, r.tagId)).length / Math.max(1, top.length);
   const hits = top.filter((r) => held.has(r.tagId));
+  if (kept) { const b = keptBucket(kept.length); const e = M.byKept[b] || (M.byKept[b] = { n: 0, recall: 0, hidden: 0 }); e.n++; e.recall += hits.length / held.size; e.hidden += held.size; }
   M.recall15 += hits.length / held.size;
   M.hit15 += hits.length ? 1 : 0;
   M.prec5 += top.slice(0, 5).filter((r) => held.has(r.tagId)).length / 5;
@@ -112,6 +117,7 @@ function finish(M, label, ms) {
   return {
     label, n: M.n, recall15: M.recall15 / M.n, hit15: M.hit15 / M.n, prec5: M.prec5 / M.n, mrr: M.mrr / M.n, contra, msPerScene: ms / M.n,
     composite: M.recall15 / M.n - (E.contraPenalty ?? 1) * contra,
+    byKept: Object.fromEntries(Object.entries(M.byKept).map(([b, e]) => [b, { scenes: e.n, recall15: e.recall / e.n, hiddenPerScene: e.hidden / e.n }])),
     calib: M.calib.map((b) => ({ range: `${b.lo.toFixed(2)}-${Math.min(b.hi, 1).toFixed(2)}`, n: b.n, meanP: b.n ? b.psum / b.n : null, hitRate: b.n ? b.hits / b.n : null })),
   };
 }
@@ -125,7 +131,7 @@ function evaluate(scoring, label) {
 // Platt scaling: fit p = sigmoid(a * logit + b) to (raw logit, hidden-tag hit)
 // pairs over the top-15 suggestions, by Newton-Raphson on the 2-parameter logistic loss.
 function fitCalibration(scoring) {
-  const cfg = { scoring: Object.assign({}, scoring, { topN: 15, calibration: null }) };
+  const cfg = { scoring: Object.assign({}, scoring, { topN: 15, calibration: null, minP: 0 }) };
   const xs = [], ys = [];
   for (const cs of cases) for (const r of recommend(cs.ctx, model, cfg)) { xs.push(r.logit); ys.push(cs.held.has(r.tagId) ? 1 : 0); }
   // Standardise x, damped Newton with backtracking on the log-loss, map back.
@@ -175,6 +181,7 @@ results.baseline = evaluatePopularity();
 results.full = evaluate(config.scoring, 'full model (config.json)');
 console.log(fmt(results.baseline));
 console.log(fmt(results.full));
+console.log('  by kept tags: ' + ['1', '2-3', '4-6', '7+'].filter((b) => results.full.byKept[b]).map((b) => { const e = results.full.byKept[b]; return `${b}: ${e.scenes} scenes, recall@15 ${pct(e.recall15).trim()} (${e.hiddenPerScene.toFixed(1)} hidden/scene)`; }).join(' | '));
 
 if (args.ablate) {
   results.ablations = [];
@@ -210,8 +217,10 @@ if (args.tune) {
     negCap: [2, 4, 8],
     'weights.tagComp': [0, 0.5, 1, 1.5],
     'weights.studioTag': [0, 0.5, 1, 1.5],
+    'weights.tagPair': [0, 0.5, 1, 1.5],
     mTagComp: [3, 10, 30],
     mStudioTag: [3, 10, 30],
+    mTagPair: [3, 10, 30],
     negCapComp: [3, 6, 10],
     mTag: [3, 10, 30, 100], mPerf: [3, 10, 30, 100], mYear: [2, 5, 15, 50], mStudio: [5, 20, 60, 200],
     mAttr: [20, 50, 200, 1000], mComp: [20, 50, 200, 1000], mYearBase: [30, 100, 300, 1000], mCombo: [2, 5, 15, 50], mPerfStudio: [2, 5, 15, 50],
