@@ -16,6 +16,7 @@
 //     cc:    { [compKey]: { [ci]: { n, t } } }    co-occurrence of ci given the cast (corrections)
 //     st:    { [sid]: { [ci]: { n, t } } }        co-occurrence of ci given the studio (corrections)
 //     tp:    { "a|b": { n, t } }                  co-occurrence given BOTH tags a and b (corrections)
+//     tt:    { "a|b|c": { n, t } }                co-occurrence given three tags (corrections beyond the pairs)
 //     year:  { [year]: { n, t } }
 //     combo: { "p1|p2[|p3..]": { n, t } }         orders 2..comboMaxOrder, bounded per order
 //     ps:    { "p|s": { n, t } }                  bounded by perfStudioMinScenes / maxPerfStudios
@@ -34,7 +35,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, tagTriple: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -285,6 +286,7 @@ export function buildArtifacts(raw, config) {
   // Second pass over scenes restricted to qualifying pairs keeps memory sane.
   const tp = {};
   let tpCount = 0;
+  const shiftOf = (t, c) => logit(clampP(shrunk((coocAdj.get(t) || { c: new Map() }).c.get(c) || 0, base[t], prior(c), mSel))) - logit(prior(c));
   {
     const minPairN = B.minTagPairN ?? 30;
     const qualifying = new Set();
@@ -300,7 +302,6 @@ export function buildArtifacts(raw, config) {
         if (qualifying.has(key)) tbl(tpAcc, key).bump(tids);
       }
     }
-    const shiftOf = (t, c) => logit(clampP(shrunk((coocAdj.get(t) || { c: new Map() }).c.get(c) || 0, base[t], prior(c), mSel))) - logit(prior(c));
     const entries = [];
     for (const [key, t] of tpAcc) {
       const a = Math.floor(key / T), b = key % T;
@@ -321,6 +322,75 @@ export function buildArtifacts(raw, config) {
     }
     entries.sort((x, y) => y[3] - x[3]);
     for (const [key, n, flat] of entries.slice(0, B.maxTagPairTables ?? 20000)) { tp[key] = { n, t: flat }; tpCount++; }
+  }
+
+  // Tag triples (order 3): corrections on top of the three single-tag shifts
+  // AND the three stored pair corrections, so a triple only contributes what
+  // the three tags say together beyond every smaller combination. Pruned to
+  // triples whose three pairs all qualify (a supported triple implies that).
+  const tt = {};
+  let ttCount = 0;
+  if ((B.tagComboMaxOrder ?? 3) >= 3) {
+    const minN = B.minTagTripleN ?? 30;
+    const qual = new Set();
+    for (const [key, count] of cooc) if (count >= (B.minTagPairN ?? 30)) qual.add(key);
+    const tkey = (a, b, c) => (a * T + b) * T + c; // a<b<c, < 2^53 for T < 200k
+    const scenesTids = [];
+    const tcount = new Map();
+    for (const row of raw.scenes) {
+      const seen = new Set(); const tids = [];
+      for (const t of row[4] || []) { const ci = idx.get(String(t)); if (ci != null && !seen.has(ci)) { seen.add(ci); tids.push(ci); } }
+      if (tids.length < 3) continue;
+      tids.sort((a, b) => a - b);
+      scenesTids.push(tids);
+      for (let i = 0; i < tids.length; i++) for (let j = i + 1; j < tids.length; j++) {
+        if (!qual.has(tids[i] * T + tids[j])) continue;
+        for (let k = j + 1; k < tids.length; k++) {
+          if (!qual.has(tids[i] * T + tids[k]) || !qual.has(tids[j] * T + tids[k])) continue;
+          const key = tkey(tids[i], tids[j], tids[k]);
+          tcount.set(key, (tcount.get(key) || 0) + 1);
+        }
+      }
+    }
+    const qualT = new Set();
+    for (const [k, n] of tcount) if (n >= minN) qualT.add(k);
+    const acc = new Map();
+    if (qualT.size) for (const tids of scenesTids) {
+      for (let i = 0; i < tids.length; i++) for (let j = i + 1; j < tids.length; j++) for (let k = j + 1; k < tids.length; k++) {
+        const key = tkey(tids[i], tids[j], tids[k]);
+        if (qualT.has(key)) tbl(acc, key).bump(tids);
+      }
+    }
+    // Stored pair correction for c (what the scorer will apply), raw and uncapped.
+    const pairCorr = (a, b, c) => {
+      const tb = tp[a + '|' + b]; if (!tb) return 0;
+      for (let i = 0; i < tb.t.length; i += 2) if (tb.t[i] === c) {
+        const pNb = clampP(1 / (1 + Math.exp(-(logit(prior(c)) + shiftOf(a, c) + shiftOf(b, c)))));
+        return logit(clampP(shrunk(tb.t[i + 1], tb.n, pNb, mSel))) - logit(pNb);
+      }
+      return 0;
+    };
+    const entries = [];
+    for (const [key, t] of acc) {
+      const c3 = key % T, rest = (key - c3) / T, b3 = rest % T, a3 = (rest - b3) / T;
+      const scored = [];
+      for (let c = 0; c < T; c++) {
+        if (c === a3 || c === b3 || c === c3) continue;
+        const countT = t.c.get(c) || 0;
+        if (countT === 0 && t.n * prior(c) < (B.minExpectedNeg ?? 5)) continue;
+        if (countT > 0 && countT < minCount) continue;
+        const baseLogit = logit(prior(c)) + shiftOf(a3, c) + shiftOf(b3, c) + shiftOf(c3, c) + pairCorr(a3, b3, c) + pairCorr(a3, c3, c) + pairCorr(b3, c3, c);
+        const pBase = clampP(1 / (1 + Math.exp(-baseLogit)));
+        const corr = logit(clampP(shrunk(countT, t.n, pBase, mSel))) - logit(pBase);
+        if (Math.abs(corr) < 0.3) continue;
+        scored.push([c, countT, prior(c) * Math.min(Math.abs(corr), capSel), corr < 0]);
+      }
+      if (!scored.length) continue;
+      const flat = topSplit(scored, K.tagTriple);
+      entries.push([a3 + '|' + b3 + '|' + c3, t.n, flat, Math.max(...scored.map((x) => x[2]))]);
+    }
+    entries.sort((x, y) => y[3] - x[3]);
+    for (const [key, n, flat] of entries.slice(0, B.maxTagTripleTables ?? 6000)) { tt[key] = { n, t: flat }; ttCount++; }
   }
 
   // Studio x tag: same construction as cc, conditioning on the studio; the
@@ -394,6 +464,7 @@ export function buildArtifacts(raw, config) {
     cc,
     st,
     tp,
+    tt,
     perfNames,
     studioNames: raw.studioNames || {},
   };
@@ -411,6 +482,7 @@ export function buildArtifacts(raw, config) {
     compCoocTables: ccSummary,
     studioTagTables: stCount,
     tagPairTables: tpCount,
+    tagTripleTables: ttCount,
   };
   return { model, summary };
 }

@@ -378,6 +378,35 @@ export function recommend(ctx, model, config) {
     if (!sumAgg) for (const [c, [d, label]] of best) add(c, wTagPair * d, label);
   }
 
+  // --- tag triples: what three existing tags say together beyond the three
+  // single shifts and the three pair corrections; strongest triple per candidate.
+  const wTagTriple = w('tagTriple');
+  if (wTagTriple && model.tt && existing.size >= 3) {
+    const ex = [...existing].sort((a, b) => a - b);
+    const rawPairCorr = (a, b, c) => {
+      const tb = model.tp && model.tp[a + '|' + b]; if (!tb) return 0;
+      for (let i = 0; i < tb.t.length; i += 2) if (tb.t[i] === c) {
+        const basep = lp(c) + rawTagShift(a, c) + rawTagShift(b, c);
+        return logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mTagPair))) - basep;
+      }
+      return 0;
+    };
+    const best = new Map();
+    for (let i = 0; i < ex.length; i++) for (let j = i + 1; j < ex.length; j++) for (let k = j + 1; k < ex.length; k++) {
+      const a = ex[i], b = ex[j], c3 = ex[k];
+      const tb = model.tt[a + '|' + b + '|' + c3]; if (!tb) continue;
+      for (let q = 0; q < tb.t.length; q += 2) {
+        const c = tb.t[q]; if (existing.has(c)) continue;
+        const basep = lp(c) + rawTagShift(a, c) + rawTagShift(b, c) + rawTagShift(c3, c) + rawPairCorr(a, b, c) + rawPairCorr(a, c3, c) + rawPairCorr(b, c3, c);
+        let d = logit(clampP(shrunk(tb.t[q + 1], tb.n, sigmoid(basep), S.mTagTriple))) - basep;
+        d = Math.max(d, -capNeg);
+        const bst = best.get(c);
+        if (!bst || Math.abs(d) > Math.abs(bst[0])) best.set(c, [d, `${d > 0 ? 'with' : 'rarely with'} "${model.names[a]}" + "${model.names[b]}" + "${model.names[c3]}"`]);
+      }
+    }
+    for (const [c, [d, label]] of best) add(c, wTagTriple * d, label);
+  }
+
   const wTagComp = w('tagComp');
   if (compKey && wTagComp && model.cc && model.cc[compKey]) {
     for (const t of existing) {

@@ -35,7 +35,8 @@
       "studioNeg": 20,
       "tagComp": 16,
       "studioTag": 12,
-      "tagPair": 10
+      "tagPair": 10,
+      "tagTriple": 10
     },
     "minExpectedNeg": 5,
     "minCompN": 500,
@@ -44,7 +45,10 @@
     "minStudioTagN": 20,
     "maxStudioTagTables": 20000,
     "minTagPairN": 30,
-    "maxTagPairTables": 6000
+    "maxTagPairTables": 6000,
+    "tagComboMaxOrder": 2,
+    "minTagTripleN": 30,
+    "maxTagTripleTables": 6000
   },
   "scoring": {
     "mTag": 30,
@@ -79,7 +83,8 @@
       "studioNeg": 1.5,
       "tagComp": 0.5,
       "studioTag": 0.5,
-      "tagPair": 1
+      "tagPair": 1,
+      "tagTriple": 0
     },
     "confidence": {
       "high": 0.4,
@@ -96,7 +101,8 @@
     "calibration": {
       "a": 0.2574,
       "b": -1.9004
-    }
+    },
+    "mTagTriple": 3
   },
   "eval": {
     "seed": 1,
