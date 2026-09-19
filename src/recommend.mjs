@@ -179,6 +179,20 @@ export function recommend(ctx, model, config) {
     }
   }
 
+  // Negative evidence: tags an existing tag strongly suppresses (e.g. a
+  // threesome tag vs a lesbian tag). Capped so one table cannot veto outright.
+  const negCap = S.negCap || 4;
+  const wTagNeg = w('tagNeg');
+  if (wTagNeg && model.coocNeg) for (const t of existing) {
+    const flat = model.coocNeg[t]; if (!flat) continue;
+    const n = base[t];
+    for (let i = 0; i < flat.length; i += 2) {
+      const c = flat[i]; if (existing.has(c)) continue;
+      const d = deltaOf(flat[i + 1], n, c, S.mTag);
+      if (d < 0) add(c, wTagNeg * Math.max(d, -negCap), null);
+    }
+  }
+
   // --- studio ---------------------------------------------------------------
   const studioDelta = new Map(); // unweighted, reused by the performer x studio correction
   const wStudio = w('studio');
@@ -188,6 +202,12 @@ export function recommend(ctx, model, config) {
       const c = tb.t[i]; if (existing.has(c)) continue;
       const d = deltaOf(tb.t[i + 1], tb.n, c, S.mStudio);
       if (d > 0) { studioDelta.set(c, d); add(c, wStudio * d, `studio "${sName}"`); }
+    }
+    const wStudioNeg = w('studioNeg');
+    if (wStudioNeg && tb.neg) for (let i = 0; i < tb.neg.length; i += 2) {
+      const c = tb.neg[i]; if (existing.has(c)) continue;
+      const d = deltaOf(tb.neg[i + 1], tb.n, c, S.mStudio);
+      if (d < 0) { studioDelta.set(c, Math.max(d, -negCap)); add(c, wStudioNeg * Math.max(d, -negCap), null); }
     }
   }
 

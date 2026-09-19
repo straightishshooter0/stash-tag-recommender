@@ -8,7 +8,8 @@
 // [c0, count0, c1, count1, ...]):
 //   { v, N, tags:[stashId], names:[..], base:[count],
 //     cooc:  { [ci]: flat }                       n = base[ci]
-//     studio:{ [sid]: { n, t: flat } }
+//     coocNeg:{ [ci]: flat }                      tags ci suppresses (count may be 0)
+//     studio:{ [sid]: { n, t: flat, neg?: flat } }
 //     perf:  { [pid]: { n, t?: flat, y?: { [year]: [nYear, ...flat] }, a?: [attrKey], b?: birthdate } }
 //     attr:  { [key]: { n, t } }                  g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
 //     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
@@ -30,7 +31,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, perf: 20, perfYear: 12, studio: 40, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -127,6 +128,28 @@ export function buildArtifacts(raw, config) {
     for (const [c, count] of top) flat.push(c, count);
     return { flat, best: top.length ? top[0][2] : 0 };
   }
+  // Negative evidence: the tags an evidence key most strongly SUPPRESSES. Only
+  // where the expected co-occurrence n * P(c) is large enough that a low count
+  // is significant (minExpectedNeg), so absence is information, not sparsity.
+  // Ranked by expected impact prior(c) * capped |shift|: a suppression only
+  // matters for tags that would otherwise be suggested, so a moderate shift on
+  // a common tag beats an extreme shift on a rare one.
+  const minExpected = B.minExpectedNeg ?? 5;
+  const negCapSel = B.negCapSelect ?? 4;
+  function selectNeg(t, k, self = -1) {
+    const scored = [];
+    for (let c = 0; c < T; c++) {
+      if (c === self || t.n * prior(c) < minExpected) continue;
+      const count = t.c.get(c) || 0;
+      const d = delta(count, t.n, c);
+      if (d < 0) scored.push([c, count, prior(c) * Math.min(-d, negCapSel)]);
+    }
+    scored.sort((a, b) => b[2] - a[2] || a[0] - b[0]);
+    const flat = [];
+    for (const [c, count] of scored.slice(0, k)) flat.push(c, count);
+    return flat;
+  }
+
   // Year bins never generate candidates; they only re-estimate a performer's
   // all-time entries, so keep the counts that matter most (largest first).
   function selectByCount(t, k) {
@@ -166,7 +189,14 @@ export function buildArtifacts(raw, config) {
     tbl(coocAdj, b).c.set(a, count);
   }
   const coocOut = {};
-  for (const [a, t] of coocAdj) { t.n = base[a]; const s = select(t, K.cooc); if (s.flat.length) coocOut[a] = s.flat; }
+  const coocNeg = {};
+  for (const [a, t] of coocAdj) {
+    t.n = base[a];
+    const s = select(t, K.cooc); if (s.flat.length) coocOut[a] = s.flat;
+    const ng = selectNeg(t, K.coocNeg, a); if (ng.length) coocNeg[a] = ng;
+  }
+  const studioOut = selectMap(studio, K.studio);
+  for (const [s, t] of studio) { if (!studioOut[s]) continue; const ng = selectNeg(t, K.studioNeg); if (ng.length) studioOut[s].neg = ng; }
 
   const perfOut = {};
   const perfNames = {};
@@ -204,7 +234,8 @@ export function buildArtifacts(raw, config) {
     names,
     base,
     cooc: coocOut,
-    studio: selectMap(studio, K.studio),
+    coocNeg,
+    studio: studioOut,
     perf: perfOut,
     attr: selectMap(attr, K.attr),
     comp: selectMap(comp, K.comp),

@@ -53,6 +53,18 @@ if (tft) {
   check(`cooc: "${best && model.names[best.t]}" -> "Trans Fucks Trans" in top-N`, !!hit, best ? `lift ${best.lift.toFixed(1)} support ${best.count} rank ${res.indexOf(hit) + 1} p=${hit && hit.p}` : 'no partner');
 } else check('tag "Trans Fucks Trans" exists', false);
 
+// 4b. Negative evidence: a present "Threesome (BBG)" must lower "Lesbian" (P(L|BBG) = 0.6% vs 10% prior).
+{
+  const les = nameToId['lesbian'], bbg = nameToId['threesome (bbg)'], bh = nameToId['brown hair (female)'];
+  if (les && bbg && bh) {
+    const cfg = { scoring: Object.assign({}, config.scoring, { topN: 400 }) };
+    const pOf = (tags) => { const r = recommend({ tags }, model, cfg).find((x) => x.tagId === les); return r ? r.p : 0; };
+    const without = pOf([bh]), withBbg = pOf([bh, bbg]);
+    const top = recommend({ tags: [bh, bbg] }, model, config);
+    check('negative evidence: "Threesome (BBG)" lowers "Lesbian" and keeps it out of the top-N', withBbg < without && !top.some((r) => r.tagId === les), `p ${without} -> ${withBbg}`);
+  } else check('tags for the negative-evidence check exist', false);
+}
+
 // 5. Cast composition alone (unknown performers, only genders) surfaces the composition's top tag.
 {
   const key = Object.keys(model.comp).filter((k) => k.includes('TF')).sort((a, b) => model.comp[b].n - model.comp[a].n)[0];

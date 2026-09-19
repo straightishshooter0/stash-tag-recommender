@@ -49,6 +49,9 @@ D_e(c) = logit P^(c | e) - logit P(c)
 | performer combinations, order 2..5 | `P^(c \| p1..pk)` | **what the members and every smaller sub-combination already predict** |
 | performer x studio | `P^(c \| p, s)` | **what p and s already predict** |
 | tag hierarchy | parents of existing tags | fixed log-odds bonus (structural, not statistical) |
+| negative: tag co-occurrence, studio | tags an existing tag / the studio strongly *suppresses*, e.g. `Threesome (BBG)` vs `Lesbian` (0.6% vs 10% prior) | global prior; shift capped at `-negCap` |
+
+Negative tables keep the top-K suppressions by *expected impact* `prior(c) * min(|shift|, cap)` among tags whose expected co-occurrence `n * P(c)` is at least `minExpectedNeg` (absence is only informative where presence was expected). Without them a common tag rides into the list on its prior even when a present tag all but rules it out.
 
 The bold rows are *corrections*: their contribution is `logit P^ - logit(parent prediction)`, so a joint table only adds what the joint data says beyond its parts. This removes double counting (a performer's own history is not counted again on top of "she is a redhead"), makes the date kernel *replace* rather than augment the all-time estimate (early-career tags stop firing on late scenes when the later bins lack them), and lets combination tables of any order coexist: a triple is a correction on top of its three pairs, which are corrections on top of the three performers, which are corrections on top of their attributes.
 
@@ -80,13 +83,13 @@ Tables store **counts only** (`n` + flat `[tag, count, ...]` top-K lists selecte
 - No mutations, scrape triggers or background tasks in Stash.
 - No learned (fitted) model: weights come from coordinate descent on a held-out fold, not gradient training. A logistic re-ranker over the same shift features is the natural next step if the naive-Bayes weights plateau.
 - No image / cover signals.
-- No negative evidence (a well-known performer *never* carrying a tag). Tables store positive shifts only; missing = independence.
+- No negative evidence for performers / attributes / combinations (only tag co-occurrence and studio carry suppression tables). Elsewhere missing = independence.
 
 ## 5. Configuration reference
 
 `build`: `requireTags`, `minCount` (2), `mSelect` (10), `perfMinScenes` (1), `perfYearMinScenes` (2), `comboMaxOrder` (5), `comboMinScenes` (3), `comboCaps` (`{2: 8000, 3: 3000, 4: 1000, 5: 500}`), `perfStudioMinScenes` (3), `maxPerfStudios` (10000), `topK` per table.
 
-`scoring`: `mTag, mPerf, mYear, mStudio, mAttr, mComp, mYearBase, mCombo, mPerfStudio` (pseudo-scene counts), `halfLifeYears`, `maxLookbackYears`, `hierarchyBonus`, `textBonus`, `useTextSignal`, `rankBy` (`posterior` | `evidence`), `topN`, `weights.{tag, performer, attr, studio, comp, year, combo, perfStudio, hierarchy, text}`, `confidence.{high, medium}`.
+`scoring`: `mTag, mPerf, mYear, mStudio, mAttr, mComp, mYearBase, mCombo, mPerfStudio` (pseudo-scene counts), `attrAgg` (`sum` | `mean` | `max`), `negCap`, `halfLifeYears`, `maxLookbackYears`, `hierarchyBonus`, `textBonus`, `useTextSignal`, `rankBy` (`posterior` | `evidence`), `topN`, `weights.{tag, tagNeg, performer, attr, studio, studioNeg, comp, year, combo, perfStudio, hierarchy, text}`, `calibration.{a, b}` (Platt, fitted by `eval.mjs`), `confidence.{high, medium}`. `build` additionally: `minExpectedNeg`, `negCapSelect`, `topK.coocNeg`, `topK.studioNeg`.
 
 `eval`: `seed`, `test`, `holdout`.
 
@@ -99,7 +102,7 @@ Tables store **counts only** (`n` + flat `[tag, count, ...]` top-K lists selecte
 
 ## 7. Results
 
-Unseen fold (seed 2, 4,000 scenes, half of tags hidden): **recall@15 72.0%** (popularity baseline 35.5%, untuned defaults 65.7%), hit@15 96.0%, prec@5 43.7%, MRR 0.810. Tuned weights: studio 1.0, performer x studio 1.0, hierarchy 1.0, performer 0.5, combo 0.5, tag 0.3, attributes 0.25, composition 0.25, year 0.25; `attrAgg = mean`, half-life 2 years. Calibrated `p` tracks the hidden-tag hit rate within a few points across all buckets (see README). What the eval taught us, in order of size: ranking by posterior (prior included) is worth +17 points over evidence-only ranking; studio is the dominant single group (-9 points without); summing a performer's attribute shifts over-counts (aggregating them fixed a 5-point loss); year bins must be selected by count, not by shift, or the date kernel hurts; scoring-time shrinkage matters much less than build-time selection (the tuner drove most `m`s down). Full tables in README and `data/eval.json`.
+Unseen fold (seed 2, 4,000 scenes, half of tags hidden): **recall@15 73.3%** (popularity baseline 35.5%, untuned defaults 65.7%), hit@15 96.1%, prec@5 44.7%, MRR 0.811. Tuned weights: hierarchy 2.0, combo 1.0, negative studio 1.0, studio 0.75, performer 0.5, performer x studio 0.5, negative tag 0.5, tag 0.3, attributes 0.25, composition 0.25, year 0.25; `attrAgg = mean`, half-life 2 years, `negCap = 2`. Calibrated `p` tracks the hidden-tag hit rate within a few points across all buckets (see README). What the eval taught us, in order of size: ranking by posterior (prior included) is worth +17 points over evidence-only ranking; studio is the dominant single group (-9 points without); summing a performer's attribute shifts over-counts (aggregating them fixed a 5-point loss); year bins must be selected by count, not by shift, or the date kernel hurts; scoring-time shrinkage matters much less than build-time selection (the tuner drove most `m`s down). Full tables in README and `data/eval.json`.
 
 ## 8. Future work
 

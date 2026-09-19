@@ -6,7 +6,7 @@ A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you
 
 Open a scene, click **Edit**: a panel appears directly under the Tags field with ranked suggestions, each with a probability and a one-line "why". Chips are tinted by confidence (green >= 50%, amber >= 20%, grey below). Clicking a chip stages the tag into the Tags selector exactly as typing it and picking it from the dropdown would; nothing is saved until you click Save. A floating tag button re-shows the panel or opens the Edit tab.
 
-Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), and tag parents. Full method and rationale: [PRD.md](PRD.md).
+Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, and *negative* evidence: the tags an existing tag or the studio strongly suppresses (capped, so no single table can veto). Full method and rationale: [PRD.md](PRD.md).
 
 ## Layout
 
@@ -43,15 +43,15 @@ Library: 87,606 scenes (50,660 tagged), 1,542 tags, 10,440 performers, 1,649 stu
 | | recall@15 | hit@15 | prec@5 | MRR@15 |
 |---|---|---|---|---|
 | popularity baseline | 35.5% | 75.3% | 16.3% | 0.401 |
-| **tuned model** | **72.0%** | **96.0%** | **43.7%** | **0.810** |
-| untuned defaults | 65.7% | 95.2% | 37.7% | 0.746 |
-| rank by evidence only (no prior) | 55.1% | 89.5% | 29.3% | 0.638 |
+| **tuned model** | **73.3%** | **96.1%** | **44.7%** | **0.811** |
+| untuned defaults (no negative evidence) | 65.7% | 95.2% | 37.7% | 0.746 |
+| rank by evidence only (no prior) | 52.9% | 88.1% | 28.2% | 0.626 |
 
-Ablations on seed 2 (recall@15 without the group): studio 62.9%, tag co-occurrence 70.5%, performer history 70.8%, performer x studio 71.5%, date kernel off 71.4%; attributes, composition, year, combos and hierarchy each within 0.2 points (kept at low weight; combos are rare in this library - 744 pairs, 79 triples, 23 quads, 4 quintuples with >= 3 shared scenes).
+Ablations on seed 2 (recall@15 without the group): studio 64.5%, tag co-occurrence 71.3%, performer history 72.2%, negative tag evidence 72.8%, date kernel off 72.8%, negative studio evidence 73.0%, attributes 73.0%, performer x studio 73.1%; composition, year, combos and hierarchy within 0.1 points (kept at low weight; combos are rare in this library - 744 pairs, 79 triples, 23 quads, 4 quintuples with >= 3 shared scenes). Negative evidence matters less in aggregate than in specific cases: with "Threesome (BBG)" on a scene, "Lesbian" (0.6% co-occurrence vs 10% prior) now drops out of the list instead of riding in on its prior.
 
-Calibration (Platt-scaled `p` vs hidden-tag hit rate, seed 2): `p` 0.10-0.20 -> 14%, 0.20-0.35 -> 33%, 0.35-0.50 -> 47%, 0.50-0.70 -> 60%, 0.70-0.85 -> 68%, 0.85-1.00 -> 80%. The hit rate is a lower bound (a suggestion absent from the scene may just be untagged), so the displayed percentage is conservative. Tiers: green >= 40%, amber >= 15%.
+Calibration (Platt-scaled `p` vs hidden-tag hit rate, seed 2): `p` 0.10-0.20 -> 14%, 0.20-0.35 -> 32%, 0.35-0.50 -> 47%, 0.50-0.70 -> 61%, 0.70-0.85 -> 69%, 0.85-1.00 -> 78%. The hit rate is a lower bound (a suggestion absent from the scene may just be untagged), so the displayed percentage is conservative. Tiers: green >= 40%, amber >= 15%.
 
-Bundle 2.43 MB, scoring 0.24 ms per scene. `check.mjs`: 15/15. Live: panel verified under the Tags field of the Edit tab on scene 86265.
+Bundle 2.52 MB, scoring 0.23 ms per scene. `check.mjs`: 16/16. Live: panel verified under the Tags field of the Edit tab on scene 86265.
 
 ## Install (you do this; nothing here touches your running instance)
 
