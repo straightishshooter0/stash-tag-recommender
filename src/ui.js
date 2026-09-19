@@ -340,6 +340,7 @@ function updateToggle(sceneId, fieldFound) {
 }
 
 let lastKey = '';
+let fieldMissingTicks = 0;
 async function tick() {
   try {
     const sceneId = sceneIdFromRoute();
@@ -356,6 +357,12 @@ async function tick() {
     if (!inEditView && !editTabActive) { removePanel(); updateToggle(sceneId, false); return; }
     if (dismissed.has(sceneId)) { removePanel(); updateToggle(sceneId, !!field); return; }
     updateToggle(sceneId, !!field);
+
+    // Edit tab active but no visible Tags field: a re-render in progress (after
+    // Save, typically) or a real layout change. Only the latter warrants the
+    // fixed fallback, so wait a few ticks before using it.
+    fieldMissingTicks = inEditView ? 0 : fieldMissingTicks + 1;
+    if (!inEditView && fieldMissingTicks < 3) return;
 
     const ctx = await fetchSceneContext(sceneId);
     if (!ctx) return; // in-flight or transient: keep whatever is on screen
@@ -397,9 +404,11 @@ async function tick() {
     const panel = document.getElementById(TAGREC_PANEL_ID);
     if (panel && (key === lastKey || holdActive())) {
       // Unchanged, or the user is working in the panel: keep the current list
-      // (React re-renders can evict the injected node, so keep it attached).
-      if (inEditView && (panel.parentNode !== field.block.parentNode || panel.previousElementSibling !== field.block)) {
-        field.block.insertAdjacentElement('afterend', panel);
+      // (React re-renders - e.g. after Save - can evict the injected node, so
+      // keep it attached under the field and out of the fixed fallback).
+      if (inEditView) {
+        if (panel.parentNode !== field.block.parentNode || panel.previousElementSibling !== field.block) field.block.insertAdjacentElement('afterend', panel);
+        panel.classList.remove('tagrec-panel--fixed');
       }
       return;
     }
