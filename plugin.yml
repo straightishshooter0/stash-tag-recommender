@@ -1,4 +1,5 @@
 name: tag-recommender
+version: 3.0.0
 description: >-
   Suggests tags while editing a scene, from association statistics mined
   read-only from the local library (naive-Bayes log-odds over co-occurrence,

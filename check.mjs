@@ -65,6 +65,23 @@ if (tft) {
   } else check('tags for the negative-evidence check exist', false);
 }
 
+// 4c. Composition-conditioned co-occurrence: one female performer + "Brown Hair (Female)"
+//     -> other hair-colour tags drop out; with two females "Blonde" stays possible.
+{
+  const bh = nameToId['brown hair (female)'];
+  const others = ['blonde', 'black hair (female)', 'redhead (female)'].map((n) => nameToId[n]).filter(Boolean);
+  const tables = model.cc && model.cc.F;
+  if (bh && others.length && tables) {
+    const one = recommend({ tags: [bh], performers: ['x'], performerInfo: { x: { name: 'x', gender: 'FEMALE' } } }, model, config);
+    const leaked = one.filter((r) => others.includes(r.tagId)).map((r) => r.name);
+    check(`cast-conditioned cooc: 1 female + "Brown Hair (Female)" -> no other hair tags (${Object.keys(tables).length} tags conditioned on "F")`, leaked.length === 0, leaked.length ? 'leaked ' + leaked.join(', ') : `${one.length} suggestions`);
+    const wide = { scoring: Object.assign({}, config.scoring, { topN: 400 }) };
+    const pOf = (perfs) => { const r = recommend({ tags: [bh], performers: Object.keys(perfs), performerInfo: perfs }, model, wide).find((x) => x.tagId === nameToId['blonde']); return r ? r.p : 0; };
+    const p1 = pOf({ x: { name: 'x', gender: 'FEMALE' } }), p2 = pOf({ x: { name: 'x', gender: 'FEMALE' }, y: { name: 'y', gender: 'FEMALE' } });
+    check('cast-conditioned cooc: two females -> "Blonde" more likely than with one', p2 > p1, `p ${p1} (F) vs ${p2} (F,F)`);
+  } else check('composition-conditioned tables and hair tags exist', false);
+}
+
 // 5. Cast composition alone (unknown performers, only genders) surfaces the composition's top tag.
 {
   const key = Object.keys(model.comp).filter((k) => k.includes('TF')).sort((a, b) => model.comp[b].n - model.comp[a].n)[0];

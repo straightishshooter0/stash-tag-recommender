@@ -299,13 +299,39 @@ export function recommend(ctx, model, config) {
   }
 
   // --- cast composition -------------------------------------------------------
-  if (performers.length && model.comp && w('comp')) {
-    const key = compositionKey(infos.map((i) => i.gcode));
-    const tb = key && model.comp[key];
+  const compKey = performers.length && infos.every((i) => i.gcode) ? compositionKey(infos.map((i) => i.gcode)) : null;
+  if (compKey && model.comp && w('comp')) {
+    const tb = model.comp[compKey];
     if (tb) for (let i = 0; i < tb.t.length; i += 2) {
       const c = tb.t[i]; if (existing.has(c)) continue;
       const d = deltaOf(tb.t[i + 1], tb.n, c, S.mComp);
-      if (d > 0) add(c, w('comp') * d, compLabel(key));
+      if (d > 0) add(c, w('comp') * d, compLabel(compKey));
+    }
+  }
+
+  // --- composition-conditioned co-occurrence -------------------------------
+  // How an existing tag's co-occurrence with c changes GIVEN the cast, as a
+  // correction on top of the plain co-occurrence shift already applied. With
+  // one female performer, "Brown Hair (Female)" all but rules out "Blonde"
+  // (they only co-occur in two-female scenes); a tag that marks an untracked
+  // extra performer shows the opposite and pushes back. Learned from counts.
+  const wTagComp = w('tagComp');
+  if (compKey && wTagComp && model.cc && model.cc[compKey]) {
+    const capNeg = S.negCapComp || 6;
+    const plainApplied = (t, c) => { // exactly what the plain tag terms added for (t, c)
+      const pos = model.cooc[t]; if (pos) { const k = flatGet(pos, c, 0); if (k) { const d = deltaOf(k, base[t], c, S.mTag); if (d > 0) return wTag * d; } }
+      const neg = model.coocNeg && model.coocNeg[t]; if (neg && wTagNeg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? wTagNeg * Math.max(d, -negCap) : 0; }
+      return 0;
+    };
+    for (const t of existing) {
+      const tb = model.cc[compKey][t]; if (!tb) continue;
+      for (let i = 0; i < tb.t.length; i += 2) {
+        const c = tb.t[i]; if (existing.has(c)) continue;
+        const basep = lp(c) + plainApplied(t, c);
+        let d = logit(clampP(shrunk(tb.t[i + 1], tb.n, sigmoid(basep), S.mTagComp))) - basep;
+        d = Math.max(d, -capNeg);
+        add(c, wTagComp * d, d > 0 ? `with "${model.names[t]}" given ${compLabel(compKey)}` : null);
+      }
     }
   }
 

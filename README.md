@@ -6,7 +6,7 @@ A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you
 
 Open a scene, click **Edit**: a panel appears directly under the Tags field with ranked suggestions, each with a probability and a one-line "why". Chips are tinted by confidence (green >= 50%, amber >= 20%, grey below). Clicking a chip stages the tag into the Tags selector exactly as typing it and picking it from the dropdown would; nothing is saved until you click Save. A floating tag button re-shows the panel or opens the Edit tab.
 
-Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, and *negative* evidence: the tags an existing tag or the studio strongly suppresses (capped, so no single table can veto). Full method and rationale: [PRD.md](PRD.md).
+Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, *negative* evidence (the tags an existing tag or the studio strongly suppresses, capped), and *cast-conditioned* co-occurrence (how an existing tag's co-occurrence with a candidate changes given the gender mix of the cast - this is what keeps a second hair-colour tag off a one-female scene without any hand-coded tag families). Full method and rationale: [PRD.md](PRD.md).
 
 ## Layout
 
@@ -43,15 +43,15 @@ Library: 87,606 scenes (50,660 tagged), 1,542 tags, 10,440 performers, 1,649 stu
 | | recall@15 | hit@15 | prec@5 | MRR@15 |
 |---|---|---|---|---|
 | popularity baseline | 35.5% | 75.3% | 16.3% | 0.401 |
-| **tuned model** | **73.3%** | **96.1%** | **44.7%** | **0.811** |
-| untuned defaults (no negative evidence) | 65.7% | 95.2% | 37.7% | 0.746 |
-| rank by evidence only (no prior) | 52.9% | 88.1% | 28.2% | 0.626 |
+| **tuned model** | **74.3%** | **96.2%** | **45.0%** | **0.811** |
+| untuned defaults (no negative / cast-conditioned evidence) | 65.7% | 95.2% | 37.7% | 0.746 |
+| rank by evidence only (no prior) | 59.3% | 91.0% | 35.3% | 0.711 |
 
-Ablations on seed 2 (recall@15 without the group): studio 64.5%, tag co-occurrence 71.3%, performer history 72.2%, negative tag evidence 72.8%, date kernel off 72.8%, negative studio evidence 73.0%, attributes 73.0%, performer x studio 73.1%; composition, year, combos and hierarchy within 0.1 points (kept at low weight; combos are rare in this library - 744 pairs, 79 triples, 23 quads, 4 quintuples with >= 3 shared scenes). Negative evidence matters less in aggregate than in specific cases: with "Threesome (BBG)" on a scene, "Lesbian" (0.6% co-occurrence vs 10% prior) now drops out of the list instead of riding in on its prior.
+Ablations on seed 2 (recall@15 without the group): studio 66.8%, tag co-occurrence 73.2%, cast-conditioned co-occurrence 73.2%, performer history 73.6%, negative studio evidence 73.6%, date kernel off 73.9%, negative tag evidence 74.2%, performer x studio 74.2%, attributes 74.2%; composition, combos and hierarchy within 0.1 points, year tuned to 0 (combos are rare in this library - 744 pairs, 79 triples, 23 quads, 4 quintuples with >= 3 shared scenes). The negative and cast-conditioned tables matter less in aggregate than in specific cases: with "Threesome (BBG)" on a scene, "Lesbian" (0.6% co-occurrence vs 10% prior) drops out instead of riding in on its prior; with one female performer and "Brown Hair (Female)", the other hair-colour tags drop out (they only co-occur in two-female scenes) and come back with a second female.
 
-Calibration (Platt-scaled `p` vs hidden-tag hit rate, seed 2): `p` 0.10-0.20 -> 14%, 0.20-0.35 -> 32%, 0.35-0.50 -> 47%, 0.50-0.70 -> 61%, 0.70-0.85 -> 69%, 0.85-1.00 -> 78%. The hit rate is a lower bound (a suggestion absent from the scene may just be untagged), so the displayed percentage is conservative. Tiers: green >= 40%, amber >= 15%.
+Calibration (Platt-scaled `p` vs hidden-tag hit rate, seed 2): `p` 0.10-0.20 -> 14%, 0.20-0.35 -> 33%, 0.35-0.50 -> 49%, 0.50-0.70 -> 60%, 0.70-0.85 -> 70%, 0.85-1.00 -> 81%. The hit rate is a lower bound (a suggestion absent from the scene may just be untagged), so the displayed percentage is conservative. Tiers: green >= 40%, amber >= 15%.
 
-Bundle 2.52 MB, scoring 0.23 ms per scene. `check.mjs`: 16/16. Live: panel verified under the Tags field of the Edit tab on scene 86265.
+Bundle 2.71 MB, scoring 0.20 ms per scene. `check.mjs`: 18/18. Live: panel verified under the Tags field of the Edit tab on scene 86265.
 
 ## Install (you do this; nothing here touches your running instance)
 
