@@ -19,7 +19,7 @@ build/index.mjs    pull (cached by fingerprint) -> data/raw.json -> data/model.j
 eval.mjs           held-out evaluation, ablations, calibration, tuning (offline, from data/raw.json)
 check.mjs          sanity suite (static read-only guard, live counts, associations, speed, bundle smoke test)
 server.mjs         companion API + page for manual verification (port 8791)
-plugin.yml         Stash plugin manifest (UI injection only)
+tag-recommender.yml         Stash plugin manifest (UI injection only)
 ```
 
 ## Build, evaluate, check
@@ -56,7 +56,7 @@ Bundle 2.71 MB, scoring 0.20 ms per scene. `check.mjs`: 18/18. Live: panel verif
 ## Install (you do this; nothing here touches your running instance)
 
 1. `node build/index.mjs`
-2. Copy this directory into your Stash config directory's `plugins/` folder (it must contain `plugin.yml`, `style.css`, `dist/recommender.js`).
+2. Copy this directory into your Stash config directory's `plugins/` folder (it must contain `tag-recommender.yml`, `style.css`, `dist/recommender.js`).
 3. Restart Stash, open a scene, click Edit.
 
 The plugin issues one `findScene` query per scene (at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.

@@ -72,18 +72,19 @@ async function fetchSceneContext(sceneId) {
   }
 }
 
-// Locate a labeled multi-select of the edit form: a React Select input whose
-// nearest ancestor block (<= 8 levels up) contains a leaf node with that label.
+// Locate a labeled multi-select of the edit form. Start from the label leaf
+// (e.g. "Tags") and take its nearest ancestor that contains EXACTLY ONE React
+// Select input: that is the form row. (Walking up from an input instead can
+// reach a container that also holds the label of a different field.)
 function findSelectField(label) {
-  const inputs = document.querySelectorAll('input[id^="react-select"]');
-  for (const inp of inputs) {
-    let node = inp.parentElement;
-    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-      if (!node || node.nodeType !== 1) continue;
-      const leaves = node.querySelectorAll('div, span, label');
-      for (const lf of leaves) {
-        if (lf.children.length === 0 && (lf.textContent || '').trim() === label) return { block: node, input: inp };
-      }
+  const leaves = document.querySelectorAll('label, div, span');
+  for (const lf of leaves) {
+    if (lf.children.length !== 0 || (lf.textContent || '').trim() !== label) continue;
+    let node = lf.parentElement;
+    for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
+      const inputs = node.querySelectorAll('input[id^="react-select"]');
+      if (inputs.length === 1) return { block: node, input: inputs[0] };
+      if (inputs.length > 1) break; // grew past the row into a container with other fields
     }
   }
   return null;
@@ -137,12 +138,15 @@ async function stageTag(name) {
       if (!opt) await sleep(100);
     }
 
-    // Clear the search box either way so a failed attempt leaves no residue.
-    setter.call(inp, '');
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
-
+    // Click BEFORE clearing the search box: clearing re-renders the menu and
+    // React may reuse the option's DOM node for a different option.
+    if (opt) opt.click();
+    await sleep(50);
+    if (inp.value) { setter.call(inp, ''); inp.dispatchEvent(new Event('input', { bubbles: true })); }
+    // Close the dropdown (it stays open after a multi-select pick and would
+    // cover the panel, which sits directly under the field).
+    inp.blur();
     if (!opt) return false;
-    opt.click();
 
     setTimeout(() => {
       const ch = [...field.block.querySelectorAll('.react-select__multi-value')].find(
@@ -176,8 +180,12 @@ function fallbackCopy(text) {
   } catch { /* ignore */ }
 }
 
+// NOTE: the panel lives INSIDE Stash's edit <form>; a <button> defaults to
+// type="submit" there and would save the scene on click, so every button is
+// type="button" and its handler stops the event.
 function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
+  if (tag === 'button') node.setAttribute('type', 'button');
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null) continue;
     if (k === 'class') node.className = v;
@@ -237,7 +245,7 @@ function renderPanel(sceneId, results, mode) {
         class: 'tagrec-close',
         title: 'Hide suggestions for this scene',
         text: '×',
-        onclick: () => { dismissed.add(sceneId); removePanel(); updateToggle(sceneId, false); },
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); dismissed.add(sceneId); removePanel(); updateToggle(sceneId, false); },
       }),
     ));
     panel.appendChild(el('div', { class: 'tagrec-list' }));
@@ -255,7 +263,9 @@ function renderPanel(sceneId, results, mode) {
   for (const r of results) {
     const row = el('div', { class: 'tagrec-row' });
     const chip = el('button', { class: 'tagrec-chip ' + tierClass(r.p), title: 'Click to add "' + r.name + '" to this scene' }, r.name);
-    chip.addEventListener('click', async () => {
+    chip.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const ok = await stageTag(r.name);
       if (ok) {
         let staged = stagedByScene.get(sceneId);
@@ -267,7 +277,7 @@ function renderPanel(sceneId, results, mode) {
       }
     });
     const copy = el('button', { class: 'tagrec-copy', title: 'Copy tag name', text: '⧉' });
-    copy.addEventListener('click', (e) => { e.stopPropagation(); copyText(r.name); flash(copy, '✓'); });
+    copy.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); copyText(r.name); flash(copy, '✓'); });
     row.appendChild(chip);
     row.appendChild(copy);
     row.appendChild(el('span', { class: 'tagrec-p', text: Math.round(r.p * 100) + '%' }));
@@ -307,7 +317,9 @@ function updateToggle(sceneId, fieldFound) {
     document.body.appendChild(btn);
   }
   btn.title = fieldFound ? 'Show tag suggestions' : 'Open the Edit tab for tag suggestions';
-  btn.onclick = () => {
+  btn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
     if (sceneId && dismissed.has(sceneId)) { dismissed.delete(sceneId); lastKey = ''; tick(); return; }
     openEditTab();
   };
