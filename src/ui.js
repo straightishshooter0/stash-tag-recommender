@@ -17,6 +17,8 @@ const tagIdByName = {};
 MODEL.names.forEach((nm, i) => { tagIdByName[String(nm).toLowerCase()] = MODEL.tags[i]; });
 const perfIdByName = {};
 for (const [id, nm] of Object.entries(MODEL.perfNames || {})) perfIdByName[String(nm).toLowerCase()] = id;
+const studioIdByName = {};
+for (const [id, nm] of Object.entries(MODEL.studioNames || {})) studioIdByName[String(nm).toLowerCase()] = id;
 
 // The edit view is an in-page tab on /scenes/{id} (no URL change); older
 // URL-based editor routes and ?scene_id= are kept for robustness.
@@ -233,6 +235,15 @@ function setStatus(msg) {
 const dismissed = new Set(); // scene ids the user closed the panel for (this session)
 const stagedByScene = new Map(); // sceneId -> Set(tag names staged via click)
 
+// Re-ranking is held while the user works in the panel (pointer inside it, or
+// within HOLD_MS of a click) so accepting several suggestions in a row does
+// not reshuffle the list under the cursor. Accepted rows still disappear at
+// once; the refreshed ranking appears when the pointer leaves the panel.
+const HOLD_MS = 6000;
+let panelHover = false;
+let holdUntil = 0;
+const holdActive = () => panelHover || Date.now() < holdUntil;
+
 function renderPanel(sceneId, results, mode) {
   let panel = document.getElementById(TAGREC_PANEL_ID);
   if (!panel) {
@@ -249,6 +260,8 @@ function renderPanel(sceneId, results, mode) {
       }),
     ));
     panel.appendChild(el('div', { class: 'tagrec-list' }));
+    panel.addEventListener('mouseenter', () => { panelHover = true; });
+    panel.addEventListener('mouseleave', () => { panelHover = false; holdUntil = 0; tick(); });
   }
   panel.classList.toggle('tagrec-panel--fixed', mode === 'fixed');
   const tb = document.getElementById(TAGREC_TOGGLE_ID);
@@ -266,6 +279,7 @@ function renderPanel(sceneId, results, mode) {
     chip.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
+      holdUntil = Date.now() + HOLD_MS;
       const ok = await stageTag(r.name);
       if (ok) {
         let staged = stagedByScene.get(sceneId);
@@ -351,11 +365,27 @@ async function tick() {
     // performers = chips in the Performers selector when every chip is known.
     const formDate = readSceneDate();
     if (formDate) ctx.date = formDate;
-    const present = new Set(ctx.tags);
-    if (field) for (const nm of chipNamesIn(field.block)) { const id = tagIdByName[nm.toLowerCase()]; if (id) present.add(id); }
-    const staged = stagedByScene.get(sceneId);
-    if (staged) for (const nm of staged) { const id = tagIdByName[nm.toLowerCase()]; if (id) present.add(id); }
+    // Chips in the selector are the form's tag state (saved tags the user has
+    // removed are gone from it; staged and manually added ones are in it).
+    const present = new Set();
+    const chipNames = field ? chipNamesIn(field.block) : null;
+    if (chipNames) {
+      for (const nm of chipNames) { const id = tagIdByName[nm.toLowerCase()]; if (id) present.add(id); }
+      const staged = stagedByScene.get(sceneId);
+      if (staged) for (const nm of staged) {
+        const id = tagIdByName[nm.toLowerCase()];
+        if (chipNames.some((c) => c.toLowerCase() === nm.toLowerCase())) { if (id) present.add(id); }
+        else staged.delete(nm); // user removed it again: suggestible once more
+      }
+    } else for (const id of ctx.tags) present.add(id);
     ctx.tags = [...present];
+    const sf = findSelectField('Studio');
+    if (sf) {
+      const sv = sf.block.querySelector('.react-select__single-value');
+      const nm = sv ? (sv.textContent || '').trim().toLowerCase() : '';
+      if (!nm) ctx.studio = null;
+      else if (studioIdByName[nm]) ctx.studio = studioIdByName[nm];
+    }
     const pf = findSelectField('Performers');
     if (pf) {
       const names = chipNamesIn(pf.block);
@@ -365,8 +395,9 @@ async function tick() {
 
     const key = [sceneId, ctx.tags.join(','), ctx.performers.join(','), ctx.studio || '', ctx.title, ctx.date || ''].join('|');
     const panel = document.getElementById(TAGREC_PANEL_ID);
-    if (key === lastKey && panel) {
-      // React re-renders can evict the injected node: keep it attached.
+    if (panel && (key === lastKey || holdActive())) {
+      // Unchanged, or the user is working in the panel: keep the current list
+      // (React re-renders can evict the injected node, so keep it attached).
       if (inEditView && (panel.parentNode !== field.block.parentNode || panel.previousElementSibling !== field.block)) {
         field.block.insertAdjacentElement('afterend', panel);
       }
