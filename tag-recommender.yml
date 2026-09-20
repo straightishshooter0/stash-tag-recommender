@@ -1,13 +1,23 @@
 name: tag-recommender
-version: 3.0.0
+version: 3.2.0
 description: >-
   Suggests tags while editing a scene, from association statistics mined
-  read-only from the local library (naive-Bayes log-odds over co-occurrence,
-  performer, cast and studio evidence; no generative AI). Run
-  `node build/index.mjs` first to generate dist/.
+  read-only from your own library (naive-Bayes log-odds over co-occurrence,
+  performer, cast and studio evidence; no generative AI). Self-contained:
+  the plugin pulls the library through Stash's own GraphQL endpoint and
+  builds its model in your browser, then keeps it fresh on a cadence.
+  Nothing runs on the Stash host and nothing is written to it.
 
 ui:
   javascript:
     - "dist/recommender.js"
   css:
     - "style.css"
+
+settings:
+  rebuildCadenceHours:
+    displayName: Model rebuild cadence (hours)
+    description: >-
+      Rebuild the model when it is older than this and the library has
+      changed (default 24 = nightly). 0 = only when you click Rebuild.
+    type: NUMBER

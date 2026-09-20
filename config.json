@@ -110,5 +110,8 @@
     "holdout": 0.5,
     "objective": "composite",
     "contraPenalty": 1
+  },
+  "browser": {
+    "cadenceHoursDefault": 24
   }
 }

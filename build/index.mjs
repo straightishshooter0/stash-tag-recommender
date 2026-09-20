@@ -1,6 +1,8 @@
-// One-shot build: ingest the live Stash DB (READ-ONLY, cached by fingerprint)
-// into data/raw.json, build data/model.json from it, and emit the
-// self-contained dist/recommender.js bundle.
+// Developer build: pull the library (READ-ONLY, cached by fingerprint) into
+// data/raw.json, build data/model.json from it (for eval/check/server), and
+// emit dist/recommender.js. The bundle contains CODE ONLY: the installed
+// plugin pulls and builds its own model in the browser (src/worker.js) using
+// the same indexer, so nothing has to run on the Stash host.
 //
 //   node build/index.mjs            fingerprint check; pull only if the DB changed
 //   node build/index.mjs --force    re-pull regardless
@@ -8,7 +10,8 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createClient, fetchScenes, fetchPerformers, fetchTags } from '../src/graphql.mjs';
+import { createClient } from '../src/graphql.mjs';
+import { pullLibrary, fingerprint, sameFingerprint } from '../src/pull.mjs';
 import { buildArtifacts } from '../src/indexer.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,44 +27,9 @@ const modelPath = path.join(dataDir, 'model.json');
 const metaPath = path.join(dataDir, 'meta.json');
 const log = (msg) => console.log(`[build] ${msg}`);
 const mb = (n) => (n / 1048576).toFixed(2) + ' MB';
-
-async function currentFingerprint(client) {
-  const sceneCount = (await client.query('{ findScenes(filter:{page:1, per_page:1}){ count } }')).findScenes.count;
-  const tagCount = (await client.query('{ findTags(filter:{page:1, per_page:1}){ count } }')).findTags.count;
-  const performerCount = (await client.query('{ findPerformers(filter:{page:1, per_page:1}){ count } }')).findPerformers.count;
-  let latestUpdatedAt = null;
-  try {
-    const d = await client.query('{ findScenes(filter:{page:1, per_page:1, sort:"updated_at", direction:DESC}){ scenes { updated_at } } }');
-    const sc = d.findScenes.scenes && d.findScenes.scenes[0];
-    if (sc) latestUpdatedAt = sc.updated_at;
-  } catch { /* older schema — counts only */ }
-  return { sceneCount, tagCount, performerCount, latestUpdatedAt };
-}
-
-async function pull(client, fp) {
-  const progress = (label) => { let last = -1; return (done, total) => { const pct = Math.floor((done / total) * 10); if (pct !== last) { last = pct; log(`${label}: ${done}/${total}`); } }; };
-  const tags = [];
-  for await (const rows of fetchTags(client, config.perPage, progress('tags'), config.pageDelayMs)) {
-    for (const t of rows) tags.push({ id: String(t.id), name: t.name, parents: (t.parents || []).map((x) => String(x.id)), children: (t.children || []).map((x) => String(x.id)) });
-  }
-  const performers = [];
-  for await (const rows of fetchPerformers(client, config.perPage, progress('performers'), config.pageDelayMs)) {
-    for (const p of rows) performers.push({ id: String(p.id), name: p.name, gender: p.gender || null, birthdate: p.birthdate || null, hair_color: p.hair_color || null, ethnicity: p.ethnicity || null, tags: (p.tags || []).map((x) => String(x.id)) });
-  }
-  const scenes = [];
-  const studioNames = {};
-  const seen = new Set();
-  for await (const rows of fetchScenes(client, config.perPage, progress('scenes'), config.pageDelayMs)) {
-    for (const sc of rows) {
-      if (seen.has(sc.id)) continue; // defensive: pagination repeats
-      seen.add(sc.id);
-      const sid = sc.studio && sc.studio.id != null ? String(sc.studio.id) : null;
-      if (sid) studioNames[sid] = sc.studio.name;
-      scenes.push([String(sc.id), sc.date || null, sid, (sc.performers || []).map((p) => String(p.id)), (sc.tags || []).map((t) => String(t.id))]);
-    }
-  }
-  return { pulledAt: new Date().toISOString(), endpoint: config.endpoint, fingerprint: fp, tags, performers, studioNames, scenes };
-}
+const src = (f) => readFileSync(path.join(rootDir, 'src', f), 'utf8');
+// Inline an ES module verbatim into the bundle scope: drop import lines, strip `export`.
+const inline = (f) => src(f).replace(/^import .*$/gm, '').replace(/^export /gm, '');
 
 async function main() {
   let meta = null;
@@ -75,16 +43,20 @@ async function main() {
   } else {
     const client = createClient(config.endpoint);
     log(`endpoint: ${config.endpoint}`);
-    const fp = await currentFingerprint(client);
+    const fp = await fingerprint(client.query);
     log(`live DB: ${fp.sceneCount} scenes, ${fp.tagCount} tags, ${fp.performerCount} performers, latest updated_at=${fp.latestUpdatedAt || 'n/a'}`);
-    const m = meta && meta.fingerprint;
-    const upToDate = !force && m && m.sceneCount === fp.sceneCount && m.tagCount === fp.tagCount && m.performerCount === fp.performerCount && (!fp.latestUpdatedAt || m.latestUpdatedAt === fp.latestUpdatedAt);
-    if (upToDate) {
-      log('fingerprint unchanged — reusing data/raw.json (no pull).');
+    if (!force && meta && sameFingerprint(meta.fingerprint, fp)) {
+      log('fingerprint unchanged - reusing data/raw.json (no pull).');
       raw = JSON.parse(readFileSync(rawPath, 'utf8'));
     } else {
-      log(meta ? 'fingerprint changed — full re-pull.' : 'no prior pull — full pull.');
-      raw = await pull(client, fp);
+      log(meta ? 'fingerprint changed - full re-pull.' : 'no prior pull - full pull.');
+      let last = '';
+      raw = await pullLibrary(client.query, { perPage: config.perPage, pageDelayMs: config.pageDelayMs }, (label, done, total) => {
+        const key = `${label}:${Math.floor((done / total) * 10)}`;
+        if (key !== last) { last = key; log(`${label}: ${done}/${total}`); }
+      });
+      raw.endpoint = config.endpoint;
+      raw.fingerprint = fp;
       mkdirSync(dataDir, { recursive: true });
       writeFileSync(rawPath, JSON.stringify(raw));
       writeFileSync(metaPath, JSON.stringify({ fingerprint: fp, pulledAt: raw.pulledAt, endpoint: config.endpoint }));
@@ -98,29 +70,41 @@ async function main() {
   mkdirSync(dataDir, { recursive: true });
   const modelJson = JSON.stringify(model);
   writeFileSync(modelPath, modelJson);
-  const sizes = {};
-  for (const k of ['cooc', 'studio', 'perf', 'attr', 'comp', 'year', 'combo', 'ps', 'hier', 'names', 'perfNames', 'studioNames']) sizes[k] = mb(JSON.stringify(model[k]).length);
-  log(`wrote ${modelPath} (${mb(modelJson.length)}) — ${Object.entries(sizes).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  log(`wrote ${modelPath} (${mb(modelJson.length)}) - what the browser builds for itself`);
 
-  // Self-contained browser bundle: config + model + scoring core + panel.
-  const recommendSrc = readFileSync(path.join(rootDir, 'src', 'recommend.mjs'), 'utf8').replace(/^export /gm, '');
-  const uiSrc = readFileSync(path.join(rootDir, 'src', 'ui.js'), 'utf8');
+  // Code-only bundle. Loaded once by the page (UI) and once more as a Worker
+  // (build); the worker branch is taken when there is no `window`.
+  const browserConfig = {
+    scoring: config.scoring,
+    build: config.build,
+    perPage: config.perPage,
+    pageDelayMs: 0,
+    cadenceHoursDefault: (config.browser && config.browser.cadenceHoursDefault) || 24,
+    version: (readFileSync(path.join(rootDir, 'tag-recommender.yml'), 'utf8').match(/^version:\s*(\S+)/m) || [])[1] || '',
+  };
   const bundle = `(function () {
 'use strict';
+const CONFIG = ${JSON.stringify(browserConfig)};
+
+${inline('recommend.mjs')}
+${inline('indexer.mjs')}
+${inline('pull.mjs')}
+
+if (typeof window === 'undefined' && typeof self !== 'undefined') {
+${src('worker.js')}
+  return;
+}
 if (window.__TAGREC_LOADED__) return;
 window.__TAGREC_LOADED__ = true;
 
-const CONFIG = ${JSON.stringify(config.scoring)};
-const MODEL = ${modelJson};
-
-${recommendSrc}
-${uiSrc}
+${src('store.js')}
+${src('ui.js')}
 })();
 `;
   mkdirSync(distDir, { recursive: true });
   const distPath = path.join(distDir, 'recommender.js');
   writeFileSync(distPath, bundle);
-  log(`wrote ${distPath} (${mb(bundle.length)})`);
+  log(`wrote ${distPath} (${(bundle.length / 1024).toFixed(0)} KB, code only)`);
   log('done.');
 }
 

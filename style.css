@@ -25,8 +25,15 @@
   padding: 10px 12px; border-bottom: 1px solid #2c2c36; font-weight: 600;
   position: sticky; top: 0; background: #1d1d24;
 }
-#tagrec-panel .tagrec-close { background: none; border: 0; color: #8b8b96; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
-#tagrec-panel .tagrec-close:hover { color: #e6e6ea; }
+#tagrec-panel .tagrec-header-btns { display: inline-flex; gap: 6px; align-items: center; }
+#tagrec-panel .tagrec-close, #tagrec-panel .tagrec-rebuild { background: none; border: 0; color: #8b8b96; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+#tagrec-panel .tagrec-rebuild { font-size: 15px; }
+#tagrec-panel .tagrec-rebuild:disabled { opacity: 0.5; cursor: progress; }
+#tagrec-panel .tagrec-close:hover, #tagrec-panel .tagrec-rebuild:hover { color: #e6e6ea; }
+
+/* Rebuild control injected on this plugin's card in Settings > Plugins. */
+.tagrec-settings { display: flex; gap: 10px; align-items: center; margin: 8px 0; font-size: 12px; }
+.tagrec-settings .tagrec-settings-note { color: #8b8b96; }
 #tagrec-panel .tagrec-status { padding: 6px 12px 0; color: #f0a8a8; font-size: 11px; }
 #tagrec-panel .tagrec-status:empty { display: none; }
 #tagrec-panel .tagrec-list { padding: 6px 0; }

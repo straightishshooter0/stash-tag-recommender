@@ -18,7 +18,7 @@ const nameToId = {}; model.names.forEach((nm, i) => { nameToId[nm.toLowerCase()]
 
 // 1. Static read-only guard: no GraphQL mutation operation anywhere in the sources.
 {
-  const files = ['src/graphql.mjs', 'src/recommend.mjs', 'src/indexer.mjs', 'src/ui.js', 'build/index.mjs', 'server.mjs', 'eval.mjs', 'check.mjs'];
+  const files = ['src/graphql.mjs', 'src/pull.mjs', 'src/recommend.mjs', 'src/indexer.mjs', 'src/store.js', 'src/worker.js', 'src/ui.js', 'build/index.mjs', 'server.mjs', 'eval.mjs', 'check.mjs'];
   const bad = files.filter((f) => /\bmutation\s*\w*\s*[({]/.test(readFileSync(path.join(rootDir, f), 'utf8')));
   check('no GraphQL mutation operation in any source file', bad.length === 0, bad.join(', '));
 }
@@ -151,25 +151,32 @@ if (tft) {
   check('findScene context query works', !!(d && d.findScene), d && d.findScene ? `"${d.findScene.title}"` : 'not found');
 }
 
-// 10. Bundle smoke test in a VM with a minimal fake DOM (no scene route -> no panel, no throw).
+// 10. Bundle smoke test in a VM with a minimal fake DOM: page branch loads, exposes
+//     recommend()/buildArtifacts(), scores the on-disk model, and its inlined
+//     buildArtifacts reproduces data/model.json from data/raw.json (same code).
 {
   const distPath = path.join(rootDir, config.distDir, 'recommender.js');
   if (existsSync(distPath)) {
     const src = readFileSync(distPath, 'utf8');
-    const fakeEl = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, appendChild() {}, setAttribute() {}, addEventListener() {} });
+    const fakeEl = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, appendChild() {}, setAttribute() {}, addEventListener() {}, remove() {} });
     const fake = { location: { pathname: '/', search: '' }, addEventListener() {}, HTMLInputElement: { prototype: {} } };
     const sandbox = {
-      window: fake, navigator: {}, setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, fetch: async () => ({ ok: false }), Event: class {}, URLSearchParams, console,
-      document: { querySelectorAll: () => [], querySelector: () => null, getElementById: () => null, body: { appendChild() {} }, createElement: fakeEl },
+      window: fake, navigator: {}, setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, fetch: async () => ({ ok: false }), Event: class {}, URLSearchParams, console: { log() {}, info() {}, warn() {}, error() {} },
+      document: { querySelectorAll: () => [], querySelector: () => null, getElementById: () => null, body: { appendChild() {} }, createElement: fakeEl, currentScript: null },
     };
     fake.document = sandbox.document;
     let err = null;
     try { vm.runInNewContext(src, sandbox, { timeout: 20000 }); } catch (e) { err = e; }
     const api = fake.__TAGREC__;
-    let res = null;
-    if (api && !err) { try { res = api.recommend({ tags: [], performers: [], studio: null }, api.model, api.config); } catch (e) { err = e; } }
-    check('bundle loads in VM and exposes recommend()', !err && api && typeof api.recommend === 'function' && Array.isArray(res), err ? String(err) : `${(src.length / 1048576).toFixed(2)} MB`);
-    check('bundle size <= 6 MB', src.length <= 6 * 1048576, `${(src.length / 1048576).toFixed(2)} MB`);
+    let res = null, rebuilt = null;
+    if (api && !err) {
+      try { res = api.recommend({ tags: [], performers: [], studio: null }, model, api.config.scoring); } catch (e) { err = e; }
+      try { const raw = JSON.parse(readFileSync(path.join(rootDir, config.dataDir, 'raw.json'), 'utf8')); rebuilt = api.buildArtifacts(raw, { scoring: api.config.scoring, build: api.config.build }).model; } catch (e) { err = e; }
+    }
+    check('bundle loads in VM and exposes recommend()', !err && api && typeof api.recommend === 'function' && Array.isArray(res), err ? String(err) : `${(src.length / 1024).toFixed(0)} KB`);
+    check('bundle buildArtifacts reproduces data/model.json', !!rebuilt && rebuilt.N === model.N && JSON.stringify(rebuilt.cooc) === JSON.stringify(model.cooc) && JSON.stringify(rebuilt.st) === JSON.stringify(model.st), rebuilt ? `N=${rebuilt.N}` : 'no rebuild');
+    check('bundle is code only (<= 512 KB)', src.length <= 512 * 1024, `${(src.length / 1024).toFixed(0)} KB`);
+    check('worker branch present in bundle', /typeof window === 'undefined' && typeof self !== 'undefined'/.test(src) && /self\.onmessage/.test(src));
   } else check('dist/recommender.js exists (run build)', false);
 }
 

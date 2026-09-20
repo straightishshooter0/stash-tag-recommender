@@ -1,6 +1,7 @@
-// Read-only GraphQL client for a Stash instance. Only issues queries — never issues a
-// mutation: the client refuses any operation that is not a query. Uses global
-// fetch (Node 18+).
+// Read-only GraphQL client for a Stash instance (Node side: build, eval,
+// check, server). Only issues queries: the client refuses any operation that
+// is not a query. Uses global fetch (Node 18+). The pull itself lives in
+// src/pull.mjs, shared with the browser.
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,41 +37,6 @@ export function createClient(endpoint, { timeoutMs = 120000 } = {}) {
     throw lastErr;
   }
   return { query };
-}
-
-// Walks `find*` pages (1-based) and yields each page's rows.
-export async function* paginate(client, buildQuery, pick, perPage, onProgress, delayMs = 0) {
-  let page = 1;
-  let total = null;
-  for (;;) {
-    const data = await client.query(buildQuery(page, perPage));
-    const { count, rows } = pick(data);
-    if (total === null) total = count ?? rows.length;
-    if (rows.length === 0) break;
-    yield rows;
-    onProgress?.(Math.min(page * perPage, total), total);
-    if (rows.length < perPage || page * perPage >= total) break;
-    page++;
-    if (delayMs > 0) await sleep(delayMs);
-  }
-}
-
-// Sorted by id so pagination is stable across pages.
-const SCENE_QUERY = (page, perPage) =>
-  `{ findScenes(filter:{page:${page}, per_page:${perPage}, sort:"id", direction:DESC}){ count scenes { id date studio{id name} tags{id} performers{id} } } }`;
-const PERFORMER_QUERY = (page, perPage) =>
-  `{ findPerformers(filter:{page:${page}, per_page:${perPage}, sort:"id", direction:DESC}){ count performers { id name gender birthdate hair_color ethnicity tags{id} } } }`;
-const TAG_QUERY = (page, perPage) =>
-  `{ findTags(filter:{page:${page}, per_page:${perPage}, sort:"id", direction:DESC}){ count tags { id name parents{id} children{id} } } }`;
-
-export async function* fetchScenes(client, perPage, onProgress, delayMs = 0) {
-  yield* paginate(client, SCENE_QUERY, (d) => ({ count: d.findScenes.count, rows: d.findScenes.scenes }), perPage, onProgress, delayMs);
-}
-export async function* fetchPerformers(client, perPage, onProgress, delayMs = 0) {
-  yield* paginate(client, PERFORMER_QUERY, (d) => ({ count: d.findPerformers.count, rows: d.findPerformers.performers }), perPage, onProgress, delayMs);
-}
-export async function* fetchTags(client, perPage, onProgress, delayMs = 0) {
-  yield* paginate(client, TAG_QUERY, (d) => ({ count: d.findTags.count, rows: d.findTags.tags }), perPage, onProgress, delayMs);
 }
 
 // The scene query used at recommend time (server + browser panel): the scene's

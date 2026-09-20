@@ -1,25 +1,29 @@
 # Stash Tag Recommender (Iteration 3)
 
-A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you edit a scene, from association statistics mined **read-only** from your own library. No generative AI: the model is naive Bayes over shrunk conditional frequencies, precomputed once and scored in the browser.
+A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you edit a scene, from association statistics mined **read-only** from your own library. No generative AI: the model is naive Bayes over shrunk conditional frequencies. **Self-contained:** the plugin pulls the library through Stash's own `/graphql` endpoint and builds its model in your browser (in a Web Worker, ~20-30 s for 88k scenes), keeps it in IndexedDB, and rebuilds on a cadence. Nothing runs on the Stash host, nothing is written to it, no other machine is involved. Install = copy the folder.
 
 ## How it works
 
-Open a scene, click **Edit**: a panel appears directly under the Tags field with ranked suggestions, each with a probability and a one-line "why". Chips are tinted by confidence (green >= 50%, amber >= 20%, grey below). Clicking a chip stages the tag into the Tags selector exactly as typing it and picking it from the dropdown would; nothing is saved until you click Save. Suggestions follow the form as you edit it (tags added or removed, performers, studio, date), but the ranking is held while your pointer is in the panel so accepting several in a row does not reshuffle the list; it refreshes when you move away. A floating tag button re-shows the panel or opens the Edit tab.
+Open a scene, click **Edit**: a panel appears directly under the Tags field with ranked suggestions, each with a probability and a one-line "why". The first time a browser opens the editor it builds the model (progress shown in the panel); afterwards the model loads from IndexedDB instantly. It rebuilds when it is older than the cadence in Settings > Plugins > tag-recommender (default 24 h) **and** the library fingerprint changed (4 small queries, checked at most hourly), or when you click the rebuild control - the ↻ in the panel header or "Rebuild tag model now" on the plugin's card in Settings > Plugins. Chips are tinted by confidence (green >= 50%, amber >= 20%, grey below). Clicking a chip stages the tag into the Tags selector exactly as typing it and picking it from the dropdown would; nothing is saved until you click Save. Suggestions follow the form as you edit it (tags added or removed, performers, studio, date), but the ranking is held while your pointer is in the panel so accepting several in a row does not reshuffle the list; it refreshes when you move away. A floating tag button re-shows the panel or opens the Edit tab.
 
 Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, *negative* evidence (the tags an existing tag or the studio strongly suppresses, capped), and *conditioned* co-occurrence: how an existing tag's co-occurrence with a candidate changes given the gender mix of the cast (keeps a second hair-colour tag off a one-female scene without hand-coded tag families), given the studio (a studio that shoots twosomes but never tags one on its threesome scenes), or given a second existing tag (tag-pair interactions, uplift or suppression beyond the two single-tag shifts). Each suggestion's "why" lists its strongest evidence for and, when present, the strongest evidence against. Full method and rationale: [PRD.md](PRD.md).
 
 ## Layout
 
 ```
-src/graphql.mjs    read-only GraphQL client (refuses non-query operations), paginated fetchers
-src/indexer.mjs    raw pull -> count tables (pure; eval rebuilds it on a training fold)
-src/recommend.mjs  scoring core, shared verbatim by Node and the browser bundle
-src/ui.js          scene-editor panel (inlined into the bundle)
-build/index.mjs    pull (cached by fingerprint) -> data/raw.json -> data/model.json -> dist/recommender.js
+src/pull.mjs       library pull (queries only) + fingerprint; shared by Node and the browser worker
+src/indexer.mjs    raw pull -> count tables (pure; the browser builds with this exact code, the eval too)
+src/recommend.mjs  scoring core, shared verbatim by Node and the browser
+src/worker.js      Web Worker branch of the bundle: pull + build off the main thread
+src/store.js       IndexedDB key-value store for the built model (per browser)
+src/ui.js          scene-editor panel, model lifecycle (load / rebuild / cadence), settings-page button
+src/graphql.mjs    Node-side read-only client (refuses non-query operations)
+build/index.mjs    dev build: pull (cached) -> data/raw.json -> data/model.json (for eval/check) -> dist/recommender.js (code only, ~80 KB)
 eval.mjs           held-out evaluation, ablations, calibration, tuning (offline, from data/raw.json)
-check.mjs          sanity suite (static read-only guard, live counts, associations, speed, bundle smoke test)
+check.mjs          sanity suite (static read-only guard, live counts, associations, speed, bundle == eval indexer)
 server.mjs         companion API + page for manual verification (port 8791)
-tag-recommender.yml         Stash plugin manifest (UI injection only)
+scripts/           one-off experiments that are not part of the plugin (e.g. the iteration-2 comparison)
+tag-recommender.yml  Stash plugin manifest (UI assets + the cadence setting; no host-side exec)
 ```
 
 ## Build, evaluate, check
@@ -57,13 +61,17 @@ Calibration (Platt-scaled `p` vs hidden-tag hit rate, seed 2, fitted on all rows
 
 Bundle 3.92 MB, scoring 0.4 ms per scene. `check.mjs`: 19/19. Live: panel verified under the Tags field of the Edit tab on scene 86265, click-to-stage verified through the installed plugin.
 
-## Install (you do this; nothing here touches your running instance)
+## Install
 
-1. `node build/index.mjs`
-2. Copy this directory into your Stash config directory's `plugins/` folder (it must contain `tag-recommender.yml`, `style.css`, `dist/recommender.js`).
-3. Restart Stash, open a scene, click Edit.
+1. Copy `tag-recommender.yml`, `style.css` and `dist/recommender.js` (build it with `node build/index.mjs --no-pull` after a first `node build/index.mjs`, or take it from a release) into a `tag-recommender/` folder under your Stash config directory's `plugins/`.
+2. Settings > Plugins > Reload plugins.
+3. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
 
-The plugin issues one `findScene` query per scene (at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.
+Requirements on the Stash host: none. Traffic from the plugin: read-only queries (the pull, the fingerprint, one `findScene` per scene at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.
+
+## Versus the iteration-2 plugin
+
+`scripts/compare-iteration2.mjs <old repo>` scores the previous plugin (its own indexer and scorer, at its latest commit) on the same fold and cases. It ranks below the popularity baseline and degrades as scenes get richer, which is the per-query max-normalised, evidence-only ranking surfacing sparse-lift artifacts: recall@15 28.7% (>= 2 tags), 19.5% (>= 5), 15.2% (>= 8) against 73.0 / 69.7 / 67.9 here and 35.3 / 35.7 / 36.1 for popularity; hit@15 ~63% at every fold against 96-99%.
 
 ## Configuration
 
