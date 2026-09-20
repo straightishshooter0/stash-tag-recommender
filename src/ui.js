@@ -87,7 +87,7 @@ async function buildInWorker(onProgress) {
       else if (m.type === 'error') { w.terminate(); reject(new Error(m.message)); }
     };
     w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'worker error')); };
-    w.postMessage({ cmd: 'build', config: { scoring: CONFIG.scoring, build: CONFIG.build, perPage: CONFIG.perPage, pageDelayMs: CONFIG.pageDelayMs } });
+    w.postMessage({ cmd: 'build', config: { scoring: CONFIG.scoring, build: CONFIG.build, perPage: CONFIG.perPage, pageDelayMs: CONFIG.pageDelayMs, version: CONFIG.version } });
   });
 }
 async function buildInPage(onProgress) {
@@ -96,7 +96,7 @@ async function buildInPage(onProgress) {
   onProgress('building model', 0, 1);
   await sleep(20); // let the status paint before the synchronous build
   const { model, summary } = buildArtifacts(raw, { scoring: CONFIG.scoring, build: CONFIG.build });
-  return { model, meta: { builtAt: new Date().toISOString(), pulledAt: raw.pulledAt, fingerprint: fp, summary } };
+  return { model, meta: { builtAt: new Date().toISOString(), pulledAt: raw.pulledAt, fingerprint: fp, summary, pluginVersion: CONFIG.version } };
 }
 
 async function rebuildModel(reason) {
@@ -148,6 +148,9 @@ async function loadModel() {
     const meta = await kvGet('meta');
     if (model && model.v === 3 && Array.isArray(model.tags)) setModel(model, meta);
   } catch { /* no persisted model */ }
+  // A model built by an older plugin version may lack tables the scorer now
+  // uses: rebuild once on version change.
+  if (MODEL && (!MODEL_META || MODEL_META.pluginVersion !== CONFIG.version)) { rebuildModel('plugin updated'); return; }
   maybeRebuild();
 }
 
@@ -168,7 +171,7 @@ async function fetchSceneContext(sceneId) {
   if (fetchInFlight) return null;
   fetchInFlight = true;
   try {
-    const json = await gqlQuery(`{ findScene(id:${Number(sceneId)}){ id title details date studio{id name} tags{id name} performers{id name gender birthdate hair_color ethnicity tags{id}} } }`);
+    const json = await gqlQuery(`{ findScene(id:${Number(sceneId)}){ id title details date director studio{id name} tags{id name} performers{id name gender birthdate hair_color ethnicity tags{id}} } }`);
     const sc = json && json.findScene;
     if (!sc) return null;
     const performerInfo = {};
@@ -179,7 +182,7 @@ async function fetchSceneContext(sceneId) {
       tags: (sc.tags || []).map((t) => String(t.id)),
       performers: (sc.performers || []).map((p) => String(p.id)),
       studio: sc.studio && sc.studio.id != null ? String(sc.studio.id) : null,
-      title: sc.title || '', details: sc.details || '', date: sc.date || null, performerInfo,
+      title: sc.title || '', details: sc.details || '', date: sc.date || null, director: sc.director || null, performerInfo,
     };
   } catch { return null; } finally { fetchInFlight = false; }
 }
@@ -204,6 +207,18 @@ const findTagsField = () => findSelectField('Tags');
 function readSceneDate() {
   const inp = document.querySelector('input[placeholder="YYYY-MM-DD"]');
   return inp && inp.value ? String(inp.value).trim() : null;
+}
+// Director typed into the edit form (a text input in the row labelled "Director").
+function readFormDirector() {
+  for (const lf of document.querySelectorAll('label')) {
+    if ((lf.textContent || '').trim() !== 'Director') continue;
+    let node = lf.parentElement;
+    for (let d = 0; node && d < 4; d++, node = node.parentElement) {
+      const inp = node.querySelector('input[type="text"], input:not([type])');
+      if (inp) return inp.value != null ? String(inp.value).trim() : null;
+    }
+  }
+  return null;
 }
 function chipNamesIn(block) {
   const out = [];
@@ -445,6 +460,8 @@ async function tick() {
     if (!ctx) return;
     const formDate = readSceneDate();
     if (formDate) ctx.date = formDate;
+    const formDirector = readFormDirector();
+    if (formDirector != null) ctx.director = formDirector || null;
     const present = new Set();
     const chipNames = field ? chipNamesIn(field.block) : null;
     if (chipNames) {
@@ -469,7 +486,7 @@ async function tick() {
       if (names.length && ids.every(Boolean)) ctx.performers = ids;
     }
 
-    const key = [sceneId, ctx.tags.join(','), ctx.performers.join(','), ctx.studio || '', ctx.title, ctx.date || ''].join('|');
+    const key = [sceneId, ctx.tags.join(','), ctx.performers.join(','), ctx.studio || '', ctx.title, ctx.date || '', ctx.director || ''].join('|');
     const panel = document.getElementById(TAGREC_PANEL_ID);
     if (panel && (key === lastKey || holdActive())) {
       if (inEditView) {

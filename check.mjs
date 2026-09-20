@@ -75,6 +75,17 @@ if (tft) {
   } else check('tags/studio for the studio x tag check exist', false);
 }
 
+// 4e. Studio hierarchy: a tiny sub-studio inherits its network's profile.
+{
+  const subs = Object.entries(model.studioParent || {}).map(([s, p]) => ({ s, p, n: model.studio[s] ? model.studio[s].n : 0, pn: model.studio[p] ? model.studio[p].n : 0 })).filter((x) => x.n >= 1 && x.n <= 3 && x.pn >= 500).sort((a, b) => b.pn - a.pn);
+  if (subs.length) {
+    const { s, p, n, pn } = subs[0];
+    const res = recommend({ studio: s }, model, config);
+    const viaNetwork = res.filter((r) => r.reasons.some((x) => /^network "/.test(x)));
+    check(`studio hierarchy: "${model.studioNames[s]}" (${n} scenes) inherits network "${model.studioNames[p]}" (${pn} scenes)`, res.length >= 5 && viaNetwork.length >= 3, `${res.length} suggestions, ${viaNetwork.length} via the network`);
+  } else check('a tiny sub-studio under a large network exists', false);
+}
+
 // 4c. Composition-conditioned co-occurrence: one female performer + "Brown Hair (Female)"
 //     -> other hair-colour tags drop out; with two females "Blonde" stays possible.
 {

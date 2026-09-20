@@ -1,18 +1,18 @@
-# PRD - Stash Tag Recommender (Iteration 3: statistical rework)
+# PRD - Stash Tag Recommender
 
-Status: implemented and verified · Date: 2026-09-18 · Repo: `claude_stash_tag_rec` (local git only, no remote)
+Status: implemented and verified · Date: 2026-09-19 · Repo: `claude_stash_tag_rec` (local git only, no remote)
 
-## 1. Why this iteration exists
+## 1. Goals and principles
 
-Iterations 1-2 (`stash_tag_rec_plugin`) built the right *stack* - read-only ingest, precomputed lift tables, an in-browser scorer inlined into a Stash UI plugin, click-to-stage in the edit form - on top of a scoring method with three defects that no amount of extra signals could fix:
+A Stash plugin that recommends tags in the scene edit view from what the library already knows - the scene's existing tags, performers (and their attributes), studio, director and date - using association statistics only. Hard constraints: **read-only against the running Stash instance** (queries only, ever; staging a tag into the unsaved edit form is UI, saving is the user's click), **no generative AI**, **self-contained install with nothing to run on the Stash host or elsewhere**, **git local only, no push**.
 
-1. **Unshrunk lift on tiny supports.** `lift = count / n / baseRate` with `performerMinScenes: 2` etc. A performer with 2 scenes carrying one tag that appears on 50 of 87k scenes scored lift ~876. Ranking tables *by lift* therefore selected the rarest tag that ever co-occurred once, not the most reliable association. (The old PRD's own example reason string, "lift 530.9", is this artifact.)
-2. **Per-query max-normalisation.** Every signal was divided by its own maximum *for that scene*, so the top candidate of each signal scored exactly 1.0 whether it rested on 2 scenes or 500. Scores were not comparable across scenes, the hand-set weights were weighting rank positions, and the "confidence" colour tiers coloured rank, not confidence.
-3. **No measurement.** The verification suite checked that the model recalled its own training data. Nothing was evaluated on held-out tags, so every threshold and weight was unvalidated.
+Design principles, each of which the rest of this document makes concrete:
 
-Secondary issues: the date signal could only *add* lift (early-career tags still fired at full strength on late scenes); performer pairs were used to model "two female performers" (a property of cast *composition*, not of a specific repeat pairing); and performer attributes that are stored in the DB (gender, hair colour, ethnicity, birthdate, performer tags) were being inferred instead of read.
-
-This iteration keeps the stack and replaces the statistics. Hard constraints are unchanged: **read-only against the running Stash instance** (queries only, ever), **no generative AI**, **git local only, no push**.
+1. **Sparse counts are shrunk, never ranked raw.** A tag seen once on a 2-scene performer is not an association; every conditional is a Beta-shrunk count ratio and every table is selected by shrunk shift.
+2. **One score scale, one output.** Evidence combines as log-odds shifts (naive Bayes) and the output is a calibrated probability, so a number means the same thing on every scene and the confidence colours are measured, not decorative.
+3. **Nothing ships unmeasured.** A held-out evaluation with a popularity baseline, per-evidence ablations, a calibration table and a contradiction rate decides weights, thresholds and whether a feature stays.
+4. **Structure is learned from counts, not hand-listed.** Cast composition, attribute exclusivity, studio conventions and tag interactions all come from conditional tables; there are no curated tag families, synonym lists or rules.
+5. **Correction, not double counting.** Every joint table (performer combinations, performer x studio, director under studio, sub-studio under network, conditioned co-occurrence) contributes only what it adds beyond its parts, measured against the raw naive-Bayes estimate.
 
 ## 2. Method
 
@@ -40,7 +40,8 @@ D_e(c) = logit P^(c | e) - logit P(c)
 | Evidence | Conditional | Shrinks toward (`p0`) |
 |---|---|---|
 | tag co-occurrence | `P^(c \| t)` for each existing tag `t` | global prior |
-| studio | `P^(c \| s)` | global prior |
+| studio | `P^(c \| s)` | **the parent network's `P^(c \| network)`** when the studio is a small sub-studio (its stored table is complete), else the global prior. Networks are aggregated over their children at build time; studio x tag and performer x studio fall back to the network's tables when the sub-studio has none. 438 sub-studios hold 36% of studio-attributed scenes here (median 3 scenes). Measured neutral on recall even on small sub-studio scenes (36.7% vs 36.8%); kept because it costs nothing and gives those scenes network-based reasons. |
+| director | `P^(c \| director)` (free-text field, normalised; >= 5 scenes) | **the studio estimate**: a level under the studio, so a director is not counted twice with the studio they work in. ~9% of tagged scenes have one (growing). Measured neutral on director scenes (67.7% both; MRR +0.003); kept at low weight. |
 | cast composition | `P^(c \| sorted gender codes)` e.g. `F,F`, `F,TF`, `TF,TF` | global prior |
 | year | `P^(c \| scene year)` - taxonomy / library drift | global prior |
 | performer attributes | `P^(c \| g:F)`, `P^(c \| hair:red)`, `P^(c \| eth:asian)`, `P^(c \| age:22-25)`, `P^(c \| ptag:<id>)` - per performer on the scene | global prior |
@@ -85,7 +86,7 @@ Tables store **counts only** (`n` + flat `[tag, count, ...]` top-K lists selecte
 - **R3** Evidence set of 2.3, with the hierarchical corrections; performer combinations up to order 5; birthdate as age-at-scene.
 - **R4** Held-out evaluation with baseline, ablations, calibration and tuning; the adopted `scoring` block is the tuned one and the README reports the numbers on an unseen seed.
 - **R5** Read-only by construction: the GraphQL client refuses any operation that is not a query; `check.mjs` statically asserts no mutation operation exists in the sources; the panel's single request is `findScene`; staging only manipulates the unsaved form.
-- **R6** UI behaviour of iteration 2 preserved (panel under the Tags field of the in-page Edit tab, click-to-stage, tier colours, toggle, fixed fallback); performers added in the form are picked up from the Performers selector.
+- **R6** Editor UI: panel directly under the Tags field of the in-page Edit tab (fixed top-right fallback only if the field cannot be found for several seconds), click-to-stage into the unsaved form, confidence tiers, per-row reasons for and against, hide/toggle control; suggestions follow the form (tags, performers, studio, director, date) with the ranking held while the pointer is in the panel.
 - **R7** Scoring < 5 ms per scene; bundle is code only (<= 512 KB); the browser build completes in well under a minute on an 88k-scene library.
 - **R8** Self-contained install: nothing to run or install on the Stash host or elsewhere; rebuild button and cadence setting inside Stash's Settings.
 
@@ -115,10 +116,6 @@ Tables store **counts only** (`n` + flat `[tag, count, ...]` top-K lists selecte
 ## 7. Results
 
 Unseen fold (seed 2, 4,000 scenes with >= 2 tags, half of tags hidden): **recall@15 73.0%** (popularity baseline 35.3%, untuned defaults 65.7%), hit@15 96.1%, prec@5 46.7%, MRR 0.818, **contradiction@15 4.9%** (baseline 34.3%). By kept tags: 1 -> 84.7%, 2-3 -> 75.7%, 4-6 -> 72.1%, 7+ -> 64.4% (more hidden tags compete for 15 slots; precision rises with context). Tuned on `recall@15 - contradiction@15`: negative tag 2.0, negative studio 1.5, tag pair 1.0, performer 1.0, studio 1.0, performer x studio 1.0, hierarchy 1.0, tag 0.5, combo 0.5, cast-conditioned 0.5, studio-conditioned 0.5, attributes 0.25, composition 0.25, year 0; `negCap = 8`, `negCapComp = 10`, `mTag = mTagComp = mStudioTag = mTagPair = 3`, half-life 2 years; display floor `minP = 0.08`. Tag pairs: neutral on the full fold at first sight (+0.6), +0.9 recall / +1.2 prec@5 / +0.010 MRR on scenes with >= 8 tags - value grows with tagging density. Calibrated `p` tracks the hidden-tag hit rate within a few points across all buckets (see README). What the eval taught us, in order of size: ranking by posterior (prior included) is worth +17 points over evidence-only ranking; studio is the dominant single group (-9 points without); summing a performer's attribute shifts over-counts (aggregating them fixed a 5-point loss); year bins must be selected by count, not by shift, or the date kernel hurts; scoring-time shrinkage matters much less than build-time selection (the tuner drove most `m`s down). Full tables in README and `data/eval.json`.
-
-### 7.1 Against the iteration-2 plugin
-
-`scripts/compare-iteration2.mjs` (a standalone experiment, not plugin code) builds the previous plugin's model with its own indexer on the same training fold and scores the same cases with its own `recommend()`. Recall@15: 28.7% (>= 2 tags), 19.5% (>= 5), 15.2% (>= 8) - below the popularity baseline (35.3 / 35.7 / 36.1) and falling with richer context, against 73.0 / 69.7 / 67.9 here; hit@15 ~63% at every fold vs 96-99%. This is section 1's diagnosis measured: max-normalised, evidence-only ranking surfaces sparse-lift artifacts, and more evidence makes it worse.
 
 ## 8. Future work
 

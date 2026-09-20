@@ -22,7 +22,7 @@ self.onmessage = async (e) => {
     const raw = await pullLibrary(query, { perPage: msg.config.perPage || 1000, pageDelayMs: msg.config.pageDelayMs || 0 }, (label, done, total) => self.postMessage({ type: 'progress', label, done, total }));
     self.postMessage({ type: 'progress', label: 'building model', done: 0, total: 1 });
     const { model, summary } = buildArtifacts(raw, msg.config);
-    self.postMessage({ type: 'done', model, meta: { builtAt: new Date().toISOString(), pulledAt: raw.pulledAt, fingerprint: fp, summary } });
+    self.postMessage({ type: 'done', model, meta: { builtAt: new Date().toISOString(), pulledAt: raw.pulledAt, fingerprint: fp, summary, pluginVersion: msg.config.version || '' } });
   } catch (err) {
     self.postMessage({ type: 'error', message: String((err && err.message) || err) });
   }

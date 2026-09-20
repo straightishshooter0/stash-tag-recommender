@@ -24,7 +24,15 @@ import { recommend } from './src/recommend.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 const config = JSON.parse(readFileSync(path.join(rootDir, 'config.json'), 'utf8'));
-const args = Object.fromEntries(process.argv.slice(2).map((a) => { const m = a.match(/^--([^=]+)(?:=(.*))?$/); return m ? [m[1], m[2] ?? true] : [a, true]; }));
+const args = Object.fromEntries(process.argv.slice(2).filter((a) => !a.startsWith('--set=')).map((a) => { const m = a.match(/^--([^=]+)(?:=(.*))?$/); return m ? [m[1], m[2] ?? true] : [a, true]; }));
+// --set=build.minTagPairN=10 (repeatable): override any config value for this run,
+// so build-time parameters can be swept without editing config.json.
+for (const a of process.argv.slice(2).filter((a) => a.startsWith('--set='))) {
+  const m = a.slice(6).match(/^([^=]+)=(.*)$/); if (!m) continue;
+  const parts = m[1].split('.'); let o = config;
+  for (const k of parts.slice(0, -1)) o = o[k] = o[k] || {};
+  const v = m[2]; o[parts[parts.length - 1]] = v === 'true' ? true : v === 'false' ? false : isNaN(Number(v)) ? v : Number(v);
+}
 const E = config.eval || {};
 const seed = Number(args.seed ?? E.seed ?? 1);
 const testN = Number(args.test ?? E.test ?? 4000);
@@ -46,14 +54,26 @@ for (const p of raw.performers) perfInfoAll[String(p.id)] = { name: p.name, gend
 
 // --- fold --------------------------------------------------------------------
 const minTags = Math.max(2, Number(args.minTags ?? E.minTags ?? 2)); // --minTags=N restricts the fold to richer scenes
-const eligible = raw.scenes.filter((r) => new Set((r[4] || []).filter((t) => tagSet.has(String(t)))).size >= minTags);
+// --studioMaxN=N: only scenes whose studio has at most N tagged scenes (small studios);
+// --onlyDirector: only scenes with a director. Population-specific folds for features that
+// only touch part of the library.
+const studioMaxN = args.studioMaxN != null ? Number(args.studioMaxN) : null;
+const onlyDirector = !!args.onlyDirector;
+const subStudioOnly = !!args.subStudioOnly; // only scenes whose studio has a parent network
+const allStudioN = {};
+for (const r of raw.scenes) if (r[2] && (r[4] || []).some((t) => tagSet.has(String(t)))) allStudioN[r[2]] = (allStudioN[r[2]] || 0) + 1;
+const hasParent = new Set((raw.studios || []).filter((s) => s.parent).map((s) => String(s.id)));
+const eligible = raw.scenes.filter((r) => new Set((r[4] || []).filter((t) => tagSet.has(String(t)))).size >= minTags
+  && (studioMaxN == null || (r[2] && (allStudioN[r[2]] || 0) <= studioMaxN))
+  && (!subStudioOnly || (r[2] && hasParent.has(String(r[2]))))
+  && (!onlyDirector || !!r[5]));
 shuffle(eligible, mulberry32(seed));
 const test = eligible.slice(0, Math.min(testN, eligible.length));
 const testIds = new Set(test.map((r) => r[0]));
 const trainRaw = Object.assign({}, raw, { scenes: raw.scenes.filter((r) => !testIds.has(r[0])) });
 const tBuild = Date.now();
 const { model, summary } = buildArtifacts(trainRaw, config);
-log(`fold seed=${seed}: ${test.length} test scenes (>= ${minTags} tags), model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms), combos by order ${JSON.stringify(summary.combosByOrder)}`);
+log(`fold seed=${seed}: ${test.length} test scenes (>= ${minTags} tags${studioMaxN != null ? `, studio <= ${studioMaxN} scenes` : ''}${onlyDirector ? ', with director' : ''}), model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms)`);
 
 const cases = test.map((r, i) => {
   const rng = mulberry32(seed * 1000003 + i);
@@ -62,7 +82,7 @@ const cases = test.map((r, i) => {
   if (k >= tags.length) k = tags.length - 1;
   const performerInfo = {};
   for (const p of r[3] || []) if (perfInfoAll[String(p)]) performerInfo[String(p)] = perfInfoAll[String(p)];
-  return { held: new Set(tags.slice(0, k)), ctx: { tags: tags.slice(k), performers: (r[3] || []).map(String), studio: r[2], date: r[1], performerInfo } };
+  return { held: new Set(tags.slice(0, k)), ctx: { tags: tags.slice(k), performers: (r[3] || []).map(String), studio: r[2], date: r[1], director: r[5] || null, performerInfo } };
 });
 
 // --- metrics -----------------------------------------------------------------
@@ -93,14 +113,19 @@ const contradicted = (keptIds, cId, minExpected = 5) => {
 
 const BUCKETS = [0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.01];
 // Breakdown by how many tags the scorer could see (kept tags), since 2-3 tag
-// scenes are scored from 1-2 tags and are the hard cases.
+// scenes are scored from 1-2 tags and are the hard cases; and by the size of
+// the scene's studio in the training fold (sub-studios are mostly tiny).
 const keptBucket = (k) => (k <= 1 ? '1' : k <= 3 ? '2-3' : k <= 6 ? '4-6' : '7+');
-function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, contra: 0, byKept: {}, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
-function tally(M, held, top, kept) {
+const trainStudioN = {};
+for (const r of trainRaw.scenes) if (r[2] && (r[4] || []).length) trainStudioN[r[2]] = (trainStudioN[r[2]] || 0) + 1;
+const studioBucket = (sid) => { if (!sid) return 'none'; const n = trainStudioN[sid] || 0; return n < 20 ? '<20' : n < 200 ? '20-199' : '200+'; };
+function fresh() { return { n: 0, recall15: 0, hit15: 0, prec5: 0, mrr: 0, contra: 0, byKept: {}, byStudio: {}, calib: BUCKETS.slice(0, -1).map((lo, i) => ({ lo, hi: BUCKETS[i + 1], n: 0, hits: 0, psum: 0 })) }; }
+function tally(M, held, top, kept, studioId) {
   M.n++;
   if (kept) M.contra += top.filter((r) => contradicted(kept, r.tagId)).length / Math.max(1, top.length);
   const hits = top.filter((r) => held.has(r.tagId));
   if (kept) { const b = keptBucket(kept.length); const e = M.byKept[b] || (M.byKept[b] = { n: 0, recall: 0, hidden: 0 }); e.n++; e.recall += hits.length / held.size; e.hidden += held.size; }
+  { const b = studioBucket(studioId); const e = M.byStudio[b] || (M.byStudio[b] = { n: 0, recall: 0 }); e.n++; e.recall += hits.length / held.size; }
   M.recall15 += hits.length / held.size;
   M.hit15 += hits.length ? 1 : 0;
   M.prec5 += top.slice(0, 5).filter((r) => held.has(r.tagId)).length / 5;
@@ -118,6 +143,7 @@ function finish(M, label, ms) {
     label, n: M.n, recall15: M.recall15 / M.n, hit15: M.hit15 / M.n, prec5: M.prec5 / M.n, mrr: M.mrr / M.n, contra, msPerScene: ms / M.n,
     composite: M.recall15 / M.n - (E.contraPenalty ?? 1) * contra,
     byKept: Object.fromEntries(Object.entries(M.byKept).map(([b, e]) => [b, { scenes: e.n, recall15: e.recall / e.n, hiddenPerScene: e.hidden / e.n }])),
+    byStudio: Object.fromEntries(Object.entries(M.byStudio).map(([b, e]) => [b, { scenes: e.n, recall15: e.recall / e.n }])),
     calib: M.calib.map((b) => ({ range: `${b.lo.toFixed(2)}-${Math.min(b.hi, 1).toFixed(2)}`, n: b.n, meanP: b.n ? b.psum / b.n : null, hitRate: b.n ? b.hits / b.n : null })),
   };
 }
@@ -125,7 +151,7 @@ function finish(M, label, ms) {
 function evaluate(scoring, label) {
   const M = fresh(); const t = Date.now();
   const cfg = { scoring: Object.assign({}, scoring, { topN: 15 }) };
-  for (const cs of cases) tally(M, cs.held, recommend(cs.ctx, model, cfg), cs.ctx.tags);
+  for (const cs of cases) tally(M, cs.held, recommend(cs.ctx, model, cfg), cs.ctx.tags, cs.ctx.studio);
   return finish(M, label, Date.now() - t);
 }
 // Platt scaling: fit p = sigmoid(a * logit + b) to (raw logit, hidden-tag hit)
@@ -166,7 +192,7 @@ function evaluatePopularity() {
     const kept = new Set(cs.ctx.tags);
     const top = [];
     for (const [ci] of order) { const id = model.tags[ci]; if (kept.has(id)) continue; top.push({ tagId: id, p: null }); if (top.length === 15) break; }
-    tally(M, cs.held, top, cs.ctx.tags);
+    tally(M, cs.held, top, cs.ctx.tags, cs.ctx.studio);
   }
   return finish(M, 'popularity baseline', Date.now() - t);
 }
@@ -182,6 +208,7 @@ results.full = evaluate(config.scoring, 'full model (config.json)');
 console.log(fmt(results.baseline));
 console.log(fmt(results.full));
 console.log('  by kept tags: ' + ['1', '2-3', '4-6', '7+'].filter((b) => results.full.byKept[b]).map((b) => { const e = results.full.byKept[b]; return `${b}: ${e.scenes} scenes, recall@15 ${pct(e.recall15).trim()} (${e.hiddenPerScene.toFixed(1)} hidden/scene)`; }).join(' | '));
+console.log('  by studio size (train scenes): ' + ['none', '<20', '20-199', '200+'].filter((b) => results.full.byStudio[b]).map((b) => { const e = results.full.byStudio[b]; return `${b}: ${e.scenes} scenes, recall@15 ${pct(e.recall15).trim()}`; }).join(' | '));
 
 if (args.ablate) {
   results.ablations = [];
@@ -192,11 +219,13 @@ if (args.ablate) {
   }
   const variants = [
     ['  - no date kernel (halfLife=0)', { halfLifeYears: 0 }],
+    ['  - no studio hierarchy (sub-studio only)', { studioParent: false }],
     ['  - rank by evidence only', { rankBy: 'evidence' }],
     ['  - no shrinkage (all m=0.01)', { mTag: 0.01, mPerf: 0.01, mYear: 0.01, mStudio: 0.01, mAttr: 0.01, mComp: 0.01, mYearBase: 0.01, mCombo: 0.01, mPerfStudio: 0.01 }],
   ];
   for (const [label, patch] of variants) {
     const r = evaluate(Object.assign(clone(config.scoring), patch), label); results.ablations.push(r); console.log(fmt(r));
+    if (/studio/i.test(label)) console.log('      by studio size: ' + ['none', '<20', '20-199', '200+'].filter((b) => r.byStudio[b]).map((b) => `${b}: ${pct(r.byStudio[b].recall15).trim()}`).join(' | '));
   }
 }
 
@@ -219,6 +248,8 @@ if (args.tune) {
     'weights.studioTag': [0, 0.5, 1, 1.5],
     'weights.tagPair': [0, 0.5, 1, 1.5],
     'weights.tagTriple': [0, 0.5, 1, 1.5],
+    'weights.director': [0, 0.5, 1, 1.5],
+    mDirector: [3, 10, 30],
     mTagComp: [3, 10, 30],
     mStudioTag: [3, 10, 30],
     mTagPair: [3, 10, 30],

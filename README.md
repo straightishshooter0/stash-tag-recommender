@@ -1,4 +1,4 @@
-# Stash Tag Recommender (Iteration 3)
+# Stash Tag Recommender
 
 A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you edit a scene, from association statistics mined **read-only** from your own library. No generative AI: the model is naive Bayes over shrunk conditional frequencies. **Self-contained:** the plugin pulls the library through Stash's own `/graphql` endpoint and builds its model in your browser (in a Web Worker, ~20-30 s for 88k scenes), keeps it in IndexedDB, and rebuilds on a cadence. Nothing runs on the Stash host, nothing is written to it, no other machine is involved. Install = copy the folder.
 
@@ -6,7 +6,7 @@ A [Stash](https://github.com/stashapp/stash) plugin that suggests tags while you
 
 Open a scene, click **Edit**: a panel appears directly under the Tags field with ranked suggestions, each with a probability and a one-line "why". The first time a browser opens the editor it builds the model (progress shown in the panel); afterwards the model loads from IndexedDB instantly. It rebuilds when it is older than the cadence in Settings > Plugins > tag-recommender (default 24 h) **and** the library fingerprint changed (4 small queries, checked at most hourly), or when you click the rebuild control - the ↻ in the panel header or "Rebuild tag model now" on the plugin's card in Settings > Plugins. Chips are tinted by confidence (green >= 50%, amber >= 20%, grey below). Clicking a chip stages the tag into the Tags selector exactly as typing it and picking it from the dropdown would; nothing is saved until you click Save. Suggestions follow the form as you edit it (tags added or removed, performers, studio, date), but the ranking is held while your pointer is in the panel so accepting several in a row does not reshuffle the list; it refreshes when you move away. A floating tag button re-shows the panel or opens the Edit tab.
 
-Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio, cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, *negative* evidence (the tags an existing tag or the studio strongly suppresses, capped), and *conditioned* co-occurrence: how an existing tag's co-occurrence with a candidate changes given the gender mix of the cast (keeps a second hair-colour tag off a one-female scene without hand-coded tag families), given the studio (a studio that shoots twosomes but never tags one on its threesome scenes), or given a second existing tag (tag-pair interactions, uplift or suppression beyond the two single-tag shifts). Each suggestion's "why" lists its strongest evidence for and, when present, the strongest evidence against. Full method and rationale: [PRD.md](PRD.md).
+Scoring, in one line: `logit P(tag | scene) = logit P(tag) + sum over evidence of w * (logit P^(tag | evidence) - logit P(tag))`, where every conditional `P^` is a count ratio shrunk toward its parent estimate with `m` pseudo-scenes. Evidence: existing tags (co-occurrence), studio (a small sub-studio shrinks toward its parent network; a director toward its studio), cast composition (gender mix), scene year, each performer's attributes (gender, hair, ethnicity, age at the scene date, performer tags), each performer's own history (date-weighted, as a correction on top of their attributes), performer combinations of order 2-5 and performer x studio (as corrections on top of their parts), tag parents, *negative* evidence (the tags an existing tag or the studio strongly suppresses, capped), and *conditioned* co-occurrence: how an existing tag's co-occurrence with a candidate changes given the gender mix of the cast (keeps a second hair-colour tag off a one-female scene without hand-coded tag families), given the studio (a studio that shoots twosomes but never tags one on its threesome scenes), or given a second existing tag (tag-pair interactions, uplift or suppression beyond the two single-tag shifts). Each suggestion's "why" lists its strongest evidence for and, when present, the strongest evidence against. Full method and rationale: [PRD.md](PRD.md).
 
 ## Layout
 
@@ -22,7 +22,7 @@ build/index.mjs    dev build: pull (cached) -> data/raw.json -> data/model.json 
 eval.mjs           held-out evaluation, ablations, calibration, tuning (offline, from data/raw.json)
 check.mjs          sanity suite (static read-only guard, live counts, associations, speed, bundle == eval indexer)
 server.mjs         companion API + page for manual verification (port 8791)
-scripts/           one-off experiments that are not part of the plugin (e.g. the iteration-2 comparison)
+scripts/           one-off experiments; not part of the plugin and not referenced by it
 tag-recommender.yml  Stash plugin manifest (UI assets + the cadence setting; no host-side exec)
 ```
 
@@ -48,10 +48,12 @@ Library: 87,610 scenes (50,661 tagged), 1,537 tags, 10,440 performers, 1,649 stu
 |---|---|---|---|---|---|
 | popularity baseline | 35.3% | 75.5% | 16.8% | 0.412 | 34.3% |
 | **tuned model** | **73.0%** | **96.1%** | **46.7%** | **0.818** | **4.9%** |
-| untuned defaults (no negative / conditioned evidence) | 65.7% | 95.2% | 37.7% | 0.746 | - |
+| untuned defaults (before the sweep, no negative / conditioned evidence) | 65.7% | 95.2% | 37.7% | 0.746 | - |
 | rank by evidence only (no prior) | 59.0% | 91.5% | 37.2% | 0.728 | 4.7% |
 
 contradiction@15 = share of top-15 suggestions that a tag already on the scene strongly contradicts (co-occurrence under a quarter of the prior, >= 5 expected). It is the "obviously wrong row" rate; recall cannot see it because such rows sit at ranks 10-15, so the sweep optimises `recall@15 - contradiction@15`. That trade costs ~1.3 recall points against a recall-only sweep and buys the negative-evidence settings that remove them.
+
+Population-specific folds (`--minTags`, `--studioMaxN`, `--subStudioOnly`, `--onlyDirector`) exist because some evidence only touches part of the library: scenes from small studios (<= 20 scenes) score 38.9% recall@15 (popularity 24.8%) and the studio hierarchy does not move them (38.8% without); scenes with a director score 67.7% either way (the studio already explains the director). Both stay in as structure that costs nothing; neither is claimed as a gain.
 
 By how many tags the scorer could see (kept tags): 1 kept -> recall@15 84.7% (733 scenes, 1.6 hidden each), 2-3 -> 75.7%, 4-6 -> 72.1%, 7+ -> 64.4% (1,201 scenes, 10.1 hidden each - recall falls because more tags compete for 15 slots; precision rises: on scenes with >= 8 tags prec@5 is 58.6% and hit@15 99.4%).
 
@@ -68,10 +70,6 @@ Bundle 3.92 MB, scoring 0.4 ms per scene. `check.mjs`: 19/19. Live: panel verifi
 3. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
 
 Requirements on the Stash host: none. Traffic from the plugin: read-only queries (the pull, the fingerprint, one `findScene` per scene at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.
-
-## Versus the iteration-2 plugin
-
-`scripts/compare-iteration2.mjs <old repo>` scores the previous plugin (its own indexer and scorer, at its latest commit) on the same fold and cases. It ranks below the popularity baseline and degrades as scenes get richer, which is the per-query max-normalised, evidence-only ranking surfacing sparse-lift artifacts: recall@15 28.7% (>= 2 tags), 19.5% (>= 5), 15.2% (>= 8) against 73.0 / 69.7 / 67.9 here and 35.3 / 35.7 / 36.1 for popularity; hit@15 ~63% at every fold against 96-99%.
 
 ## Configuration
 

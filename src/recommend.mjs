@@ -84,6 +84,12 @@ export function performerAttrKeys(info, tagIndex) {
   return keys;
 }
 
+// Director key: the free-text director field, normalised (case, spacing).
+export function directorKey(s) {
+  const v = s == null ? '' : String(s).trim().toLowerCase().replace(/\s+/g, ' ');
+  return v || null;
+}
+
 // Cast composition key from gender codes, e.g. "F,F" or "F,TF"; null with no cast.
 export function compositionKey(codes) {
   if (!codes.length) return null;
@@ -193,21 +199,67 @@ export function recommend(ctx, model, config) {
     }
   }
 
-  // --- studio ---------------------------------------------------------------
-  const studioDelta = new Map(); // unweighted, reused by the performer x studio correction
+  // --- studio, hierarchical -------------------------------------------------
+  // A sub-studio's conditional shrinks toward its parent network's conditional
+  // (which shrinks toward the global prior), so a 3-scene sub-studio inherits
+  // the network profile and a large one is governed by its own counts.
+  const studioDelta = new Map(); // unweighted (negatives capped), reused by the performer x studio correction
   const wStudio = w('studio');
-  if (studio && wStudio && model.studio[studio]) {
-    const tb = model.studio[studio]; const sName = (model.studioNames && model.studioNames[studio]) || studio;
-    for (let i = 0; i < tb.t.length; i += 2) {
-      const c = tb.t[i]; if (existing.has(c)) continue;
-      const d = deltaOf(tb.t[i + 1], tb.n, c, S.mStudio);
-      if (d > 0) { studioDelta.set(c, d); add(c, wStudio * d, `studio "${sName}"`); }
+  const wStudioNeg = w('studioNeg');
+  const studioK = model.studioK || 40;
+  const sTb = studio ? model.studio[studio] : null;
+  // The network only fills in for a sub-studio whose own positive list is
+  // complete (small studio): a large sub-studio's unknown (truncated) counts
+  // must not be overridden by the network's, negatives included.
+  const parentId = studio && S.studioParent !== false && model.studioParent ? model.studioParent[studio] || null : null;
+  const network = parentId && (!sTb || sTb.t.length / 2 < studioK) ? parentId : null;
+  const nTb = network ? model.studio[network] : null;
+  // count of c in a table: from its positive or negative list; 0 when the positive
+  // list is complete (not truncated); otherwise unknown (null).
+  const tableCount = (tb, c) => {
+    let k = -1;
+    for (let i = 0; i < tb.t.length; i += 2) if (tb.t[i] === c) { k = tb.t[i + 1]; break; }
+    if (k < 0 && tb.neg) for (let i = 0; i < tb.neg.length; i += 2) if (tb.neg[i] === c) { k = tb.neg[i + 1]; break; }
+    if (k >= 0) return k;
+    return tb.t.length / 2 < studioK ? 0 : null;
+  };
+  const studioEstimate = (c) => { // P^(c | studio) through the hierarchy
+    let p0 = prior(c);
+    if (nTb) { const k = tableCount(nTb, c); if (k != null) p0 = clampP(shrunk(k, nTb.n, p0, S.mStudio)); }
+    if (sTb) { const k = tableCount(sTb, c); if (k != null) p0 = clampP(shrunk(k, sTb.n, p0, S.mStudio)); }
+    return p0;
+  };
+  const rawStudioShift = (c) => (sTb || nTb ? logit(studioEstimate(c)) - lp(c) : 0);
+  if (studio && (wStudio || wStudioNeg) && (sTb || nTb)) {
+    const sName = (model.studioNames && model.studioNames[studio]) || studio;
+    const nName = network ? (model.studioNames && model.studioNames[network]) || network : '';
+    const cands = new Set();
+    for (const tb of [sTb, nTb]) if (tb) { for (let i = 0; i < tb.t.length; i += 2) cands.add(tb.t[i]); if (tb.neg) for (let i = 0; i < tb.neg.length; i += 2) cands.add(tb.neg[i]); }
+    for (const c of cands) {
+      if (existing.has(c)) continue;
+      const d = rawStudioShift(c);
+      const own = sTb && tableCount(sTb, c) > 0;
+      if (d > 0 && wStudio) { studioDelta.set(c, d); add(c, wStudio * d, own ? `studio "${sName}"` : `network "${nName}"`); }
+      else if (d < 0 && wStudioNeg) { const dc = Math.max(d, -negCap); studioDelta.set(c, dc); add(c, wStudioNeg * dc, own || !nTb ? `rare at studio "${sName}"` : `rare at network "${nName}"`); }
     }
-    const wStudioNeg = w('studioNeg');
-    if (wStudioNeg && tb.neg) for (let i = 0; i < tb.neg.length; i += 2) {
-      const c = tb.neg[i]; if (existing.has(c)) continue;
-      const d = deltaOf(tb.neg[i + 1], tb.n, c, S.mStudio);
-      if (d < 0) { studioDelta.set(c, Math.max(d, -negCap)); add(c, wStudioNeg * Math.max(d, -negCap), `rare at studio "${sName}"`); }
+  }
+
+  // --- director: a level under the studio. P^(c | director) shrinks toward the
+  // studio estimate (directors mostly work within one studio), applied as a
+  // correction beyond the studio shift so the two are not double-counted.
+  const wDirector = w('director');
+  const dirKey = directorKey(ctx.director);
+  if (wDirector && dirKey && model.director && model.director[dirKey]) {
+    const tb = model.director[dirKey];
+    const cands = [];
+    for (let i = 0; i < tb.t.length; i += 2) cands.push([tb.t[i], tb.t[i + 1]]);
+    if (tb.neg) for (let i = 0; i < tb.neg.length; i += 2) cands.push([tb.neg[i], tb.neg[i + 1]]);
+    for (const [c, count] of cands) {
+      if (existing.has(c)) continue;
+      const basep = lp(c) + rawStudioShift(c);
+      let d = logit(clampP(shrunk(count, tb.n, sigmoid(basep), S.mDirector))) - basep;
+      if (d < 0) d = Math.max(d, -negCap);
+      add(c, wDirector * d, `${d > 0 ? 'director' : 'rare for director'} "${ctx.director}"`);
     }
   }
 
@@ -325,23 +377,18 @@ export function recommend(ctx, model, config) {
     const neg = model.coocNeg && model.coocNeg[t]; if (neg) for (let i = 0; i < neg.length; i += 2) if (neg[i] === c) { const d = deltaOf(neg[i + 1], base[t], c, S.mTag); return d < 0 ? d : 0; }
     return 0;
   };
-  const rawStudioShift = (c) => {
-    if (!studio || !model.studio[studio]) return 0;
-    const tb = model.studio[studio];
-    const k = flatGet(tb.t, c, 0); if (k) { const d = deltaOf(k, tb.n, c, S.mStudio); if (d > 0) return d; }
-    if (tb.neg) for (let i = 0; i < tb.neg.length; i += 2) if (tb.neg[i] === c) { const d = deltaOf(tb.neg[i + 1], tb.n, c, S.mStudio); return d < 0 ? d : 0; }
-    return 0;
-  };
   const capNeg = S.negCapComp || 6;
 
   // --- studio x tag: how an existing tag's co-occurrence with c changes AT
   // this studio, beyond studio + tag separately. E.g. a studio that mostly
   // shoots twosomes, but never tags one on its threesome scenes.
   const wStudioTag = w('studioTag');
-  if (studio && wStudioTag && model.st && model.st[studio]) {
-    const sName = (model.studioNames && model.studioNames[studio]) || studio;
+  if (studio && wStudioTag && model.st && (model.st[studio] || (network && model.st[network]))) {
     for (const t of existing) {
-      const tb = model.st[studio][t]; if (!tb) continue;
+      // The sub-studio's own table when it exists, else the network's.
+      const own = model.st[studio] && model.st[studio][t];
+      const tb = own || (network && model.st[network] && model.st[network][t]); if (!tb) continue;
+      const sName = own ? (model.studioNames && model.studioNames[studio]) || studio : (model.studioNames && model.studioNames[network]) || network;
       for (let i = 0; i < tb.t.length; i += 2) {
         const c = tb.t[i]; if (existing.has(c)) continue;
         const basep = lp(c) + rawTagShift(t, c) + rawStudioShift(c);
@@ -464,9 +511,10 @@ export function recommend(ctx, model, config) {
 
   // --- performer x studio: correction beyond performer + studio -------------
   if (studio && performers.length && model.ps && w('perfStudio')) {
-    const sName = (model.studioNames && model.studioNames[studio]) || studio;
     for (let i = 0; i < performers.length; i++) {
-      const tb = model.ps[performers[i] + '|' + studio]; if (!tb) continue;
+      const own = model.ps[performers[i] + '|' + studio];
+      const tb = own || (network && model.ps[performers[i] + '|' + network]); if (!tb) continue;
+      const sName = own ? (model.studioNames && model.studioNames[studio]) || studio : (model.studioNames && model.studioNames[network]) || network;
       for (let k = 0; k < tb.t.length; k += 2) {
         const c = tb.t[k]; if (existing.has(c)) continue;
         const basep = lp(c) + (perfContrib[i].get(c) || 0) + wStudio * (studioDelta.get(c) || 0);

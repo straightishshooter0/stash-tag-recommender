@@ -9,7 +9,9 @@
 //   { v, N, tags:[stashId], names:[..], base:[count],
 //     cooc:  { [ci]: flat }                       n = base[ci]
 //     coocNeg:{ [ci]: flat }                      tags ci suppresses (count may be 0)
-//     studio:{ [sid]: { n, t: flat, neg?: flat } }
+//     studio:{ [sid]: { n, t: flat, neg?: flat } }  (parent networks included, aggregated over children)
+//     studioParent: { [sid]: parentSid }            sub-studio -> network (scorer shrinks toward it)
+//     director: { [name]: { n, t, neg? } }          normalised director name (>= directorMinScenes)
 //     perf:  { [pid]: { n, t?: flat, y?: { [year]: [nYear, ...flat] }, a?: [attrKey], b?: birthdate } }
 //     attr:  { [key]: { n, t } }                  g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
 //     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
@@ -27,7 +29,7 @@
 // An untagged scene says nothing about which tags apply, so priors and
 // conditionals are estimated over the tagged library.
 
-import { GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, shrunk, logit, clampP } from './recommend.mjs';
+import { GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, directorKey, shrunk, logit, clampP } from './recommend.mjs';
 
 class Tbl {
   constructor() { this.n = 0; this.c = new Map(); }
@@ -35,7 +37,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, tagTriple: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, tagTriple: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, director: 30, directorNeg: 15, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -65,6 +67,12 @@ export function buildArtifacts(raw, config) {
     gcode.set(id, GENDER_CODE[p.gender] || null);
   }
 
+  // Studio hierarchy: a sub-studio's scenes also count toward its parent
+  // network, so the network gets its own tables and the scorer can shrink a
+  // small sub-studio toward its network instead of the global prior.
+  const parentOf = new Map();
+  for (const s of raw.studios || []) if (s.parent && String(s.parent) !== String(s.id)) parentOf.set(String(s.id), String(s.parent));
+
   // Pre-pass: tagged-scene count per performer (used to pick combo members on big casts).
   const requireTags = B.requireTags !== false;
   const perfSceneCount = new Map();
@@ -75,6 +83,7 @@ export function buildArtifacts(raw, config) {
 
   const cooc = new Map(); // a*T+b -> count (a<b)
   const studio = new Map(), perf = new Map(), attr = new Map(), comp = new Map(), year = new Map(), combo = new Map(), ps = new Map();
+  const director = new Map(); // normalised director name -> Tbl
   const perfYear = new Map(); // pid -> Map(year -> Tbl)
   const ccAcc = new Map(); // "comp|tagIdx" -> Tbl (co-occurrence given the cast composition)
   const stAcc = new Map(); // "studio|tagIdx" -> Tbl (co-occurrence given the studio)
@@ -94,7 +103,11 @@ export function buildArtifacts(raw, config) {
     }
     const y = date && /^\d{4}/.test(String(date)) ? String(date).slice(0, 4) : null;
     const s = sid != null ? String(sid) : null;
+    const net = s ? parentOf.get(s) || null : null;
     if (s) { tbl(studio, s).bump(tids); for (const ti of tids) tbl(stAcc, s + '|' + ti).bump(tids); }
+    if (net) { tbl(studio, net).bump(tids); for (const ti of tids) tbl(stAcc, net + '|' + ti).bump(tids); }
+    const dk = directorKey(row[5]);
+    if (dk) tbl(director, dk).bump(tids);
     if (y) tbl(year, y).bump(tids);
     const P = []; const pseen = new Set();
     for (const p of pidsRaw || []) { const id = String(p); if (!pseen.has(id)) { pseen.add(id); P.push(id); } }
@@ -105,6 +118,7 @@ export function buildArtifacts(raw, config) {
       const pr = perfById.get(p);
       const ab = ageBand(pr && pr.birthdate, date); if (ab) tbl(attr, 'age:' + ab).bump(tids);
       if (s) tbl(ps, p + '|' + s).bump(tids);
+      if (net) tbl(ps, p + '|' + net).bump(tids);
     }
     if (P.length) {
       const codes = P.map((p) => gcode.get(p) || null);
@@ -208,6 +222,8 @@ export function buildArtifacts(raw, config) {
   }
   const studioOut = selectMap(studio, K.studio);
   for (const [s, t] of studio) { if (!studioOut[s]) continue; const ng = selectNeg(t, K.studioNeg); if (ng.length) studioOut[s].neg = ng; }
+  const directorOut = selectMap(director, K.director, B.directorMinScenes ?? 5);
+  for (const [d, t] of director) { if (!directorOut[d]) continue; const ng = selectNeg(t, K.directorNeg); if (ng.length) directorOut[d].neg = ng; }
 
   const perfOut = {};
   const perfNames = {};
@@ -452,6 +468,7 @@ export function buildArtifacts(raw, config) {
     cooc: coocOut,
     coocNeg,
     studio: studioOut,
+    director: directorOut,
     perf: perfOut,
     attr: selectMap(attr, K.attr),
     comp: selectMap(comp, K.comp),
@@ -465,6 +482,8 @@ export function buildArtifacts(raw, config) {
     st,
     tp,
     tt,
+    studioK: K.studio,
+    studioParent: Object.fromEntries([...parentOf].filter(([s]) => studio.has(s))),
     perfNames,
     studioNames: raw.studioNames || {},
   };
@@ -474,6 +493,8 @@ export function buildArtifacts(raw, config) {
     tags: T,
     performers: Object.keys(perfOut).length,
     studios: Object.keys(model.studio).length,
+    subStudios: Object.keys(model.studioParent).length,
+    directors: Object.keys(directorOut).length,
     attrKeys: Object.keys(model.attr).length,
     compositions: Object.keys(model.comp).length,
     years: Object.keys(model.year).length,

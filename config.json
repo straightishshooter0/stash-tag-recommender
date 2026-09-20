@@ -36,7 +36,9 @@
       "tagComp": 16,
       "studioTag": 12,
       "tagPair": 10,
-      "tagTriple": 10
+      "tagTriple": 10,
+      "director": 30,
+      "directorNeg": 15
     },
     "minExpectedNeg": 5,
     "minCompN": 500,
@@ -48,7 +50,8 @@
     "maxTagPairTables": 6000,
     "tagComboMaxOrder": 2,
     "minTagTripleN": 30,
-    "maxTagTripleTables": 6000
+    "maxTagTripleTables": 6000,
+    "directorMinScenes": 5
   },
   "scoring": {
     "mTag": 30,
@@ -84,7 +87,8 @@
       "tagComp": 0.5,
       "studioTag": 0.5,
       "tagPair": 1,
-      "tagTriple": 0
+      "tagTriple": 0,
+      "director": 1
     },
     "confidence": {
       "high": 0.4,
@@ -102,7 +106,8 @@
       "a": 0.2574,
       "b": -1.9004
     },
-    "mTagTriple": 3
+    "mTagTriple": 3,
+    "mDirector": 10
   },
   "eval": {
     "seed": 1,

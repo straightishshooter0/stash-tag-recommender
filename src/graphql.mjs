@@ -42,7 +42,7 @@ export function createClient(endpoint, { timeoutMs = 120000 } = {}) {
 // The scene query used at recommend time (server + browser panel): the scene's
 // own fields plus the performer attributes the scorer uses as evidence.
 export const SCENE_CONTEXT_QUERY = (id) =>
-  `{ findScene(id:${Number(id)}){ id title details date studio{id name} tags{id name} performers{id name gender birthdate hair_color ethnicity tags{id}} } }`;
+  `{ findScene(id:${Number(id)}){ id title details date director studio{id name} tags{id name} performers{id name gender birthdate hair_color ethnicity tags{id}} } }`;
 
 export function sceneToContext(sc) {
   if (!sc) return null;
@@ -61,6 +61,7 @@ export function sceneToContext(sc) {
     title: sc.title || '',
     details: sc.details || '',
     date: sc.date || null,
+    director: sc.director || null,
     performerInfo,
   };
 }
