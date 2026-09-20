@@ -12,6 +12,7 @@
 //     studio:{ [sid]: { n, t: flat, neg?: flat } }  (parent networks included, aggregated over children)
 //     studioParent: { [sid]: parentSid }            sub-studio -> network (scorer shrinks toward it)
 //     director: { [name]: { n, t, neg? } }          normalised director name (>= directorMinScenes)
+//     text:  { [token]: { n, t } }                  title/details token -> tags (alias-seeded)
 //     perf:  { [pid]: { n, t?: flat, y?: { [year]: [nYear, ...flat] }, a?: [attrKey], b?: birthdate } }
 //     attr:  { [key]: { n, t } }                  g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
 //     comp:  { [key]: { n, t } }                  "F,F" | "F,TF" | ...
@@ -29,7 +30,7 @@
 // An untagged scene says nothing about which tags apply, so priors and
 // conditionals are estimated over the tagged library.
 
-import { GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, directorKey, shrunk, logit, clampP } from './recommend.mjs';
+import { GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, directorKey, textTokens, shrunk, logit, clampP } from './recommend.mjs';
 
 class Tbl {
   constructor() { this.n = 0; this.c = new Map(); }
@@ -37,7 +38,7 @@ class Tbl {
 }
 const tbl = (map, key) => { let t = map.get(key); if (!t) { t = new Tbl(); map.set(key, t); } return t; };
 
-const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, tagTriple: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, director: 30, directorNeg: 15, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
+const DEFAULT_TOPK = { cooc: 40, coocNeg: 20, tagComp: 16, studioTag: 12, tagPair: 10, tagTriple: 10, perf: 20, perfYear: 12, studio: 40, studioNeg: 20, director: 30, directorNeg: 15, text: 20, attr: 60, comp: 60, year: 60, combo: 8, perfStudio: 8 };
 const DEFAULT_COMBO_CAPS = { 2: 8000, 3: 3000, 4: 1000, 5: 500 };
 
 export function buildArtifacts(raw, config) {
@@ -84,6 +85,8 @@ export function buildArtifacts(raw, config) {
   const cooc = new Map(); // a*T+b -> count (a<b)
   const studio = new Map(), perf = new Map(), attr = new Map(), comp = new Map(), year = new Map(), combo = new Map(), ps = new Map();
   const director = new Map(); // normalised director name -> Tbl
+  const text = new Map(); // token -> Tbl (scenes whose title/details contain the token)
+  const vocab = raw.vocab || [];
   const perfYear = new Map(); // pid -> Map(year -> Tbl)
   const ccAcc = new Map(); // "comp|tagIdx" -> Tbl (co-occurrence given the cast composition)
   const stAcc = new Map(); // "studio|tagIdx" -> Tbl (co-occurrence given the studio)
@@ -108,6 +111,7 @@ export function buildArtifacts(raw, config) {
     if (net) { tbl(studio, net).bump(tids); for (const ti of tids) tbl(stAcc, net + '|' + ti).bump(tids); }
     const dk = directorKey(row[5]);
     if (dk) tbl(director, dk).bump(tids);
+    for (const vi of row[6] || []) { const tk = vocab[vi]; if (tk) tbl(text, tk).bump(tids); }
     if (y) tbl(year, y).bump(tids);
     const P = []; const pseen = new Set();
     for (const p of pidsRaw || []) { const id = String(p); if (!pseen.has(id)) { pseen.add(id); P.push(id); } }
@@ -222,6 +226,28 @@ export function buildArtifacts(raw, config) {
   }
   const studioOut = selectMap(studio, K.studio);
   for (const [s, t] of studio) { if (!studioOut[s]) continue; const ng = selectNeg(t, K.studioNeg); if (ng.length) studioOut[s].neg = ng; }
+  // Text: tokens seen in >= minTextDf scenes, plus a pseudo-count seed from
+  // each tag's own name and aliases (so a rare tag is pulled by its own
+  // vocabulary until real counts take over). Bounded by impact.
+  const textOut = {};
+  if (B.text !== false && text.size) {
+    const minDf = B.minTextDf ?? 20;
+    const seed = B.textAliasSeed ?? 3;
+    const seeded = new Set();
+    if (seed > 0) for (const t of tagRows) {
+      const ci = idx.get(String(t.id));
+      const toks = new Set(textTokens([t.name, ...(t.aliases || [])].join(' ')));
+      for (const tk of toks) { const tb = tbl(text, tk); tb.n += seed; tb.c.set(ci, (tb.c.get(ci) || 0) + seed); seeded.add(tk); }
+    }
+    const entries = [];
+    for (const [tk, t] of text) {
+      if (t.n < minDf && !seeded.has(tk)) continue;
+      const s = select(t, K.text);
+      if (s.flat.length) entries.push([tk, t.n, s.flat, s.best]);
+    }
+    entries.sort((a, b) => b[3] - a[3]);
+    for (const [tk, n, flat] of entries.slice(0, B.maxTextTokens ?? 6000)) textOut[tk] = { n, t: flat };
+  }
   const directorOut = selectMap(director, K.director, B.directorMinScenes ?? 5);
   for (const [d, t] of director) { if (!directorOut[d]) continue; const ng = selectNeg(t, K.directorNeg); if (ng.length) directorOut[d].neg = ng; }
 
@@ -469,6 +495,7 @@ export function buildArtifacts(raw, config) {
     coocNeg,
     studio: studioOut,
     director: directorOut,
+    text: textOut,
     perf: perfOut,
     attr: selectMap(attr, K.attr),
     comp: selectMap(comp, K.comp),
@@ -495,6 +522,7 @@ export function buildArtifacts(raw, config) {
     studios: Object.keys(model.studio).length,
     subStudios: Object.keys(model.studioParent).length,
     directors: Object.keys(directorOut).length,
+    textTokens: Object.keys(textOut).length,
     attrKeys: Object.keys(model.attr).length,
     compositions: Object.keys(model.comp).length,
     years: Object.keys(model.year).length,

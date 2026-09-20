@@ -59,6 +59,7 @@ const minTags = Math.max(2, Number(args.minTags ?? E.minTags ?? 2)); // --minTag
 // only touch part of the library.
 const studioMaxN = args.studioMaxN != null ? Number(args.studioMaxN) : null;
 const onlyDirector = !!args.onlyDirector;
+const onlyDetails = !!args.onlyDetails; // only scenes with >= 10 text tokens (a real description)
 const subStudioOnly = !!args.subStudioOnly; // only scenes whose studio has a parent network
 const allStudioN = {};
 for (const r of raw.scenes) if (r[2] && (r[4] || []).some((t) => tagSet.has(String(t)))) allStudioN[r[2]] = (allStudioN[r[2]] || 0) + 1;
@@ -66,14 +67,15 @@ const hasParent = new Set((raw.studios || []).filter((s) => s.parent).map((s) =>
 const eligible = raw.scenes.filter((r) => new Set((r[4] || []).filter((t) => tagSet.has(String(t)))).size >= minTags
   && (studioMaxN == null || (r[2] && (allStudioN[r[2]] || 0) <= studioMaxN))
   && (!subStudioOnly || (r[2] && hasParent.has(String(r[2]))))
-  && (!onlyDirector || !!r[5]));
+  && (!onlyDirector || !!r[5])
+  && (!onlyDetails || (r[6] || []).length >= 10));
 shuffle(eligible, mulberry32(seed));
 const test = eligible.slice(0, Math.min(testN, eligible.length));
 const testIds = new Set(test.map((r) => r[0]));
 const trainRaw = Object.assign({}, raw, { scenes: raw.scenes.filter((r) => !testIds.has(r[0])) });
 const tBuild = Date.now();
 const { model, summary } = buildArtifacts(trainRaw, config);
-log(`fold seed=${seed}: ${test.length} test scenes (>= ${minTags} tags${studioMaxN != null ? `, studio <= ${studioMaxN} scenes` : ''}${onlyDirector ? ', with director' : ''}), model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms)`);
+log(`fold seed=${seed}: ${test.length} test scenes (>= ${minTags} tags${studioMaxN != null ? `, studio <= ${studioMaxN} scenes` : ''}${onlyDirector ? ', with director' : ''}${onlyDetails ? ', with description' : ''}), model on ${summary.scenesTagged} tagged train scenes (${Date.now() - tBuild} ms)`);
 
 const cases = test.map((r, i) => {
   const rng = mulberry32(seed * 1000003 + i);
@@ -82,7 +84,8 @@ const cases = test.map((r, i) => {
   if (k >= tags.length) k = tags.length - 1;
   const performerInfo = {};
   for (const p of r[3] || []) if (perfInfoAll[String(p)]) performerInfo[String(p)] = perfInfoAll[String(p)];
-  return { held: new Set(tags.slice(0, k)), ctx: { tags: tags.slice(k), performers: (r[3] || []).map(String), studio: r[2], date: r[1], director: r[5] || null, performerInfo } };
+  const textTokens = (r[6] || []).map((i) => raw.vocab[i]).filter(Boolean);
+  return { held: new Set(tags.slice(0, k)), ctx: { tags: tags.slice(k), performers: (r[3] || []).map(String), studio: r[2], date: r[1], director: r[5] || null, textTokens, performerInfo } };
 });
 
 // --- metrics -----------------------------------------------------------------
@@ -250,6 +253,9 @@ if (args.tune) {
     'weights.tagTriple': [0, 0.5, 1, 1.5],
     'weights.director': [0, 0.5, 1, 1.5],
     mDirector: [3, 10, 30],
+    'weights.text': [0, 0.25, 0.5, 1, 1.5],
+    mText: [3, 10, 30, 100],
+    textAgg: ['sum', 'max', 'top3'],
     mTagComp: [3, 10, 30],
     mStudioTag: [3, 10, 30],
     mTagPair: [3, 10, 30],

@@ -38,7 +38,8 @@
       "tagPair": 10,
       "tagTriple": 10,
       "director": 30,
-      "directorNeg": 15
+      "directorNeg": 15,
+      "text": 20
     },
     "minExpectedNeg": 5,
     "minCompN": 500,
@@ -51,7 +52,11 @@
     "tagComboMaxOrder": 2,
     "minTagTripleN": 30,
     "maxTagTripleTables": 6000,
-    "directorMinScenes": 5
+    "directorMinScenes": 5,
+    "minTextDf": 20,
+    "textAliasSeed": 0,
+    "maxTextTokens": 6000,
+    "text": false
   },
   "scoring": {
     "mTag": 30,
@@ -67,8 +72,6 @@
     "halfLifeYears": 2,
     "maxLookbackYears": 12,
     "hierarchyBonus": 1,
-    "textBonus": 0.5,
-    "useTextSignal": false,
     "rankBy": "posterior",
     "topN": 15,
     "weights": {
@@ -108,7 +111,9 @@
     },
     "mTagTriple": 3,
     "mDirector": 10,
-    "directorBase": "prior"
+    "directorBase": "prior",
+    "mText": 100,
+    "textAgg": "max"
   },
   "eval": {
     "seed": 1,

@@ -92,7 +92,7 @@ async function buildInWorker(onProgress) {
 }
 async function buildInPage(onProgress) {
   const fp = await fingerprint(gqlQuery);
-  const raw = await pullLibrary(gqlQuery, { perPage: CONFIG.perPage, pageDelayMs: CONFIG.pageDelayMs }, onProgress);
+  const raw = await pullLibrary(gqlQuery, { perPage: CONFIG.perPage, pageDelayMs: CONFIG.pageDelayMs, text: !!(CONFIG.build && CONFIG.build.text) }, onProgress);
   onProgress('building model', 0, 1);
   await sleep(20); // let the status paint before the synchronous build
   const { model, summary } = buildArtifacts(raw, { scoring: CONFIG.scoring, build: CONFIG.build });
@@ -208,18 +208,19 @@ function readSceneDate() {
   const inp = document.querySelector('input[placeholder="YYYY-MM-DD"]');
   return inp && inp.value ? String(inp.value).trim() : null;
 }
-// Director typed into the edit form (a text input in the row labelled "Director").
-function readFormDirector() {
+// Text field of the edit form by its row label ("Director", "Title", "Details").
+function readFormField(label) {
   for (const lf of document.querySelectorAll('label')) {
-    if ((lf.textContent || '').trim() !== 'Director') continue;
+    if ((lf.textContent || '').trim() !== label) continue;
     let node = lf.parentElement;
     for (let d = 0; node && d < 4; d++, node = node.parentElement) {
-      const inp = node.querySelector('input[type="text"], input:not([type])');
+      const inp = node.querySelector('textarea, input[type="text"], input:not([type])');
       if (inp) return inp.value != null ? String(inp.value).trim() : null;
     }
   }
   return null;
 }
+const readFormDirector = () => readFormField('Director');
 function chipNamesIn(block) {
   const out = [];
   for (const ch of block.querySelectorAll('.react-select__multi-value')) {
@@ -462,6 +463,8 @@ async function tick() {
     if (formDate) ctx.date = formDate;
     const formDirector = readFormDirector();
     if (formDirector != null) ctx.director = formDirector || null;
+    const formTitle = readFormField('Title'); if (formTitle != null) ctx.title = formTitle;
+    const formDetails = readFormField('Details'); if (formDetails != null) ctx.details = formDetails;
     const present = new Set();
     const chipNames = field ? chipNamesIn(field.block) : null;
     if (chipNames) {
@@ -486,7 +489,7 @@ async function tick() {
       if (names.length && ids.every(Boolean)) ctx.performers = ids;
     }
 
-    const key = [sceneId, ctx.tags.join(','), ctx.performers.join(','), ctx.studio || '', ctx.title, ctx.date || '', ctx.director || ''].join('|');
+    const key = [sceneId, ctx.tags.join(','), ctx.performers.join(','), ctx.studio || '', ctx.title, (ctx.details || '').length, ctx.date || '', ctx.director || ''].join('|');
     const panel = document.getElementById(TAGREC_PANEL_ID);
     if (panel && (key === lastKey || holdActive())) {
       if (inEditView) {

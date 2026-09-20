@@ -19,7 +19,7 @@ self.onmessage = async (e) => {
   };
   try {
     const fp = await fingerprint(query);
-    const raw = await pullLibrary(query, { perPage: msg.config.perPage || 1000, pageDelayMs: msg.config.pageDelayMs || 0 }, (label, done, total) => self.postMessage({ type: 'progress', label, done, total }));
+    const raw = await pullLibrary(query, { perPage: msg.config.perPage || 1000, pageDelayMs: msg.config.pageDelayMs || 0, text: !!(msg.config.build && msg.config.build.text) }, (label, done, total) => self.postMessage({ type: 'progress', label, done, total }));
     self.postMessage({ type: 'progress', label: 'building model', done: 0, total: 1 });
     const { model, summary } = buildArtifacts(raw, msg.config);
     self.postMessage({ type: 'done', model, meta: { builtAt: new Date().toISOString(), pulledAt: raw.pulledAt, fingerprint: fp, summary, pluginVersion: msg.config.version || '' } });

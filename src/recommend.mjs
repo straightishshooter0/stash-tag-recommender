@@ -84,6 +84,23 @@ export function performerAttrKeys(info, tagIndex) {
   return keys;
 }
 
+// Text tokens of a scene's title + details: lower-cased alphabetic unigrams of
+// 3+ chars, stop-words removed, unique, capped. Used at pull time (tables) and
+// at scoring time (the form's text), so both sides tokenise identically.
+const STOPWORDS = new Set(('a about above after again against all also am an and any are as at be because been before being below between both but by can could did do does doing down during each few for from further had has have having he her here hers herself him himself his how i if in into is it its itself just let me more most my myself no nor not now of off on once only or other our ours ourselves out over own same she should so some such than that the their theirs them themselves then there these they this those through to too under until up very was we were what when where which while who whom why will with would you your yours yourself yourselves ' +
+  'scene video watch watching get gets getting one two like really get big new full see').split(' '));
+export function textTokens(s, cap = 400) {
+  const out = new Set();
+  if (!s) return [];
+  for (const w of String(s).toLowerCase().match(/[a-z][a-z']{2,}/g) || []) {
+    const t = w.replace(/'/g, '');
+    if (t.length < 3 || STOPWORDS.has(t)) continue;
+    out.add(t);
+    if (out.size >= cap) break;
+  }
+  return [...out];
+}
+
 // Director key: the free-text director field, normalised (case, spacing).
 export function directorKey(s) {
   const v = s == null ? '' : String(s).trim().toLowerCase().replace(/\s+/g, ' ');
@@ -140,9 +157,6 @@ export function tagIndexOf(model) {
 function flatGet(flat, ci, start) {
   for (let i = start; i < flat.length; i += 2) if (flat[i] === ci) return flat[i + 1];
   return 0;
-}
-function tokenize(s) {
-  return new Set(String(s).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
 }
 function popcount(m) { let c = 0; while (m) { c += m & 1; m >>= 1; } return c; }
 
@@ -249,7 +263,7 @@ export function recommend(ctx, model, config) {
   // correction beyond the studio shift so the two are not double-counted.
   const wDirector = w('director');
   const dirKey = directorKey(ctx.director);
-  if (wDirector && dirKey && model.director && model.director[dirKey]) {
+  if (wDirector && dirKey && model.director && Object.prototype.hasOwnProperty.call(model.director, dirKey) && model.director[dirKey].t) {
     const tb = model.director[dirKey];
     const cands = [];
     for (let i = 0; i < tb.t.length; i += 2) cands.push([tb.t[i], tb.t[i + 1]]);
@@ -536,13 +550,31 @@ export function recommend(ctx, model, config) {
     }
   }
 
-  // --- optional text: title/details words shared with candidate tag names ----
-  if (S.useTextSignal && w('text') && S.textBonus && (ctx.title || ctx.details)) {
-    const tokens = tokenize(`${ctx.title || ''} ${ctx.details || ''}`);
-    for (const c of [...cand.keys()]) {
-      let ov = 0;
-      for (const tk of tokenize(model.names[c] || '')) if (tokens.has(tk)) ov++;
-      if (ov) add(c, w('text') * S.textBonus * ov, 'matches title');
+  // --- text: naive-Bayes evidence from the scene's title + details --------
+  // Each token has a learned table P^(c | token) (seeded by the tag's own name
+  // and aliases). Tokens in one description are correlated, so per candidate
+  // the shifts are aggregated by S.textAgg: 'sum' | 'max' | 'top3' (default).
+  const wText = w('text');
+  if (wText && model.text) {
+    const tokens = Array.isArray(ctx.textTokens) ? ctx.textTokens : textTokens(`${ctx.title || ''} ${ctx.details || ''}`);
+    const per = new Map(); // c -> [[d, token], ...]
+    for (const tk of tokens) {
+      // own-property check: a token such as "constructor" would otherwise hit Object.prototype
+      const tb = Object.prototype.hasOwnProperty.call(model.text, tk) ? model.text[tk] : null; if (!tb || !tb.t) continue;
+      for (let i = 0; i < tb.t.length; i += 2) {
+        const c = tb.t[i]; if (existing.has(c)) continue;
+        const d = deltaOf(tb.t[i + 1], tb.n, c, S.mText);
+        if (d <= 0) continue;
+        let arr = per.get(c); if (!arr) { arr = []; per.set(c, arr); }
+        arr.push([d, tk]);
+      }
+    }
+    const agg = S.textAgg || 'top3';
+    for (const [c, arr] of per) {
+      arr.sort((a, b) => b[0] - a[0]);
+      const used = agg === 'sum' ? arr : agg === 'max' ? arr.slice(0, 1) : arr.slice(0, 3);
+      const d = used.reduce((s, x) => s + x[0], 0);
+      add(c, wText * d, `text "${used.map((x) => x[1]).join('", "')}"`);
     }
   }
 

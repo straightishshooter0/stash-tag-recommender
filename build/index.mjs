@@ -51,7 +51,7 @@ async function main() {
     } else {
       log(meta ? 'fingerprint changed - full re-pull.' : 'no prior pull - full pull.');
       let last = '';
-      raw = await pullLibrary(client.query, { perPage: config.perPage, pageDelayMs: config.pageDelayMs }, (label, done, total) => {
+      raw = await pullLibrary(client.query, { perPage: config.perPage, pageDelayMs: config.pageDelayMs, text: config.build.text !== false }, (label, done, total) => {
         const key = `${label}:${Math.floor((done / total) * 10)}`;
         if (key !== last) { last = key; log(`${label}: ${done}/${total}`); }
       });

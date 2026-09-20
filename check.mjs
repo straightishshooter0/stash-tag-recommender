@@ -15,6 +15,14 @@ let failures = 0;
 function check(label, ok, detail = '') { console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ' - ' + detail : ''}`); if (!ok) failures++; }
 const idx = tagIndexOf(model);
 const nameToId = {}; model.names.forEach((nm, i) => { nameToId[nm.toLowerCase()] = model.tags[i]; });
+// Tag lookup tolerant of catalogue renames: exact name first, else the most
+// used tag whose name matches the pattern (e.g. "Blonde" -> "Blonde Hair (Female)").
+function tagLike(exact, re) {
+  if (nameToId[exact]) return nameToId[exact];
+  let best = null;
+  model.names.forEach((nm, i) => { if (re.test(nm) && (best == null || model.base[i] > model.base[best])) best = i; });
+  return best == null ? undefined : model.tags[best];
+}
 
 // 1. Static read-only guard: no GraphQL mutation operation anywhere in the sources.
 {
@@ -35,7 +43,7 @@ const client = createClient(config.endpoint);
 }
 
 // 4. Known association: the strongest co-occurrence partner of "Trans Fucks Trans" surfaces it.
-const tft = nameToId['trans fucks trans'];
+const tft = tagLike('trans fucks trans', /^trans fucks trans/i);
 if (tft) {
   const tftCi = idx.get(tft);
   // Strongest well-supported partner by shrunk shift (raw lift would pick a support-2 artifact).
@@ -55,7 +63,7 @@ if (tft) {
 
 // 4b. Negative evidence: a present "Threesome (BBG)" must lower "Lesbian" (P(L|BBG) = 0.6% vs 10% prior).
 {
-  const les = nameToId['lesbian'], bbg = nameToId['threesome (bbg)'], bh = nameToId['brown hair (female)'];
+  const les = tagLike('lesbian', /^lesbian$/i), bbg = tagLike('threesome (bbg)', /^threesome \(bbg\)/i), bh = tagLike('brown hair (female)', /^brown hair \(female\)/i);
   if (les && bbg && bh) {
     const cfg = { scoring: Object.assign({}, config.scoring, { topN: 400 }) };
     const pOf = (tags) => { const r = recommend({ tags }, model, cfg).find((x) => x.tagId === les); return r ? r.p : 0; };
@@ -67,12 +75,23 @@ if (tft) {
 
 // 4d. Studio x tag: "Asshole Fever" is mostly twosomes but never tags one on its BBG scenes.
 {
-  const bbg = nameToId['threesome (bbg)'], ts = nameToId['twosome (straight)'];
+  const bbg = tagLike('threesome (bbg)', /^threesome \(bbg\)/i), ts = tagLike('twosome (straight)', /^twosome \(straight\)/i);
   const sid = Object.entries(model.studioNames).find(([, n]) => n === 'Asshole Fever');
   if (bbg && ts && sid) {
     const res = recommend({ tags: [bbg], studio: sid[0] }, model, config);
     check('studio x tag: BBG at Asshole Fever -> no "Twosome (Straight)"', !res.some((r) => r.tagId === ts), `${res.length} suggestions, tables for studio: ${Object.keys((model.st || {})[sid[0]] || {}).length}`);
   } else check('tags/studio for the studio x tag check exist', false);
+}
+
+// 4f. Text: a description alone (no tags/performers/studio) pulls in the tags it talks about.
+{
+  const anal = tagLike('anal', /^anal$/i), creampie = tagLike('creampie', /^creampie$/i);
+  if (!config.build || config.build.text === false) console.log('SKIP  text evidence is disabled (build.text = false)');
+  else if (anal && creampie && model.text) {
+    const res = recommend({ title: 'Backdoor creampie', details: 'She takes it in the ass and gets an anal creampie at the end.' }, model, config);
+    const ids = new Set(res.map((r) => r.tagId));
+    check(`text: description mentioning anal + creampie -> both tags suggested (${Object.keys(model.text).length} token tables)`, ids.has(anal) && ids.has(creampie), res.slice(0, 5).map((r) => r.name).join(', '));
+  } else check('text tables and the Anal / Creampie tags exist', false);
 }
 
 // 4e. Studio hierarchy: a tiny sub-studio inherits its network's profile.
@@ -89,17 +108,18 @@ if (tft) {
 // 4c. Composition-conditioned co-occurrence: one female performer + "Brown Hair (Female)"
 //     -> other hair-colour tags drop out; with two females "Blonde" stays possible.
 {
-  const bh = nameToId['brown hair (female)'];
-  const others = ['blonde', 'black hair (female)', 'redhead (female)'].map((n) => nameToId[n]).filter(Boolean);
+  const bh = tagLike('brown hair (female)', /^brown hair \(female\)/i);
+  const blonde = tagLike('blonde', /^blond(e)? hair \(female\)|^blonde$/i);
+  const others = [blonde, tagLike('black hair (female)', /^black hair \(female\)/i), tagLike('redhead (female)', /^red(head| hair) \(female\)/i)].filter(Boolean);
   const tables = model.cc && model.cc.F;
   if (bh && others.length && tables) {
     const one = recommend({ tags: [bh], performers: ['x'], performerInfo: { x: { name: 'x', gender: 'FEMALE' } } }, model, config);
     const leaked = one.filter((r) => others.includes(r.tagId)).map((r) => r.name);
     check(`cast-conditioned cooc: 1 female + "Brown Hair (Female)" -> no other hair tags (${Object.keys(tables).length} tags conditioned on "F")`, leaked.length === 0, leaked.length ? 'leaked ' + leaked.join(', ') : `${one.length} suggestions`);
     const wide = { scoring: Object.assign({}, config.scoring, { topN: 400 }) };
-    const pOf = (perfs) => { const r = recommend({ tags: [bh], performers: Object.keys(perfs), performerInfo: perfs }, model, wide).find((x) => x.tagId === nameToId['blonde']); return r ? r.p : 0; };
+    const pOf = (perfs) => { const r = recommend({ tags: [bh], performers: Object.keys(perfs), performerInfo: perfs }, model, wide).find((x) => x.tagId === blonde); return r ? r.p : 0; };
     const p1 = pOf({ x: { name: 'x', gender: 'FEMALE' } }), p2 = pOf({ x: { name: 'x', gender: 'FEMALE' }, y: { name: 'y', gender: 'FEMALE' } });
-    check('cast-conditioned cooc: two females -> "Blonde" more likely than with one', p2 > p1, `p ${p1} (F) vs ${p2} (F,F)`);
+    check(`cast-conditioned cooc: two females -> "${model.names[idx.get(blonde)]}" more likely than with one`, p2 > p1, `p ${p1} (F) vs ${p2} (F,F)`);
   } else check('composition-conditioned tables and hair tags exist', false);
 }
 
