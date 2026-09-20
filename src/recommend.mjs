@@ -254,9 +254,13 @@ export function recommend(ctx, model, config) {
     const cands = [];
     for (let i = 0; i < tb.t.length; i += 2) cands.push([tb.t[i], tb.t[i + 1]]);
     if (tb.neg) for (let i = 0; i < tb.neg.length; i += 2) cands.push([tb.neg[i], tb.neg[i + 1]]);
+    // S.directorBase: 'studio' (default) measures the director against the
+    // scene's studio estimate; 'prior' treats the director as independent
+    // evidence against the global prior.
+    const againstPrior = S.directorBase === 'prior';
     for (const [c, count] of cands) {
       if (existing.has(c)) continue;
-      const basep = lp(c) + rawStudioShift(c);
+      const basep = lp(c) + (againstPrior ? 0 : rawStudioShift(c));
       let d = logit(clampP(shrunk(count, tb.n, sigmoid(basep), S.mDirector))) - basep;
       if (d < 0) d = Math.max(d, -negCap);
       add(c, wDirector * d, `${d > 0 ? 'director' : 'rare for director'} "${ctx.director}"`);

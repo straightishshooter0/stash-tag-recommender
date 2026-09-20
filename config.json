@@ -88,7 +88,7 @@
       "studioTag": 0.5,
       "tagPair": 1,
       "tagTriple": 0,
-      "director": 1
+      "director": 0.5
     },
     "confidence": {
       "high": 0.4,
@@ -107,7 +107,8 @@
       "b": -1.9004
     },
     "mTagTriple": 3,
-    "mDirector": 10
+    "mDirector": 10,
+    "directorBase": "prior"
   },
   "eval": {
     "seed": 1,

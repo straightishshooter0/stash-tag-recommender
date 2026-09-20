@@ -12,7 +12,7 @@ Design principles, each of which the rest of this document makes concrete:
 2. **One score scale, one output.** Evidence combines as log-odds shifts (naive Bayes) and the output is a calibrated probability, so a number means the same thing on every scene and the confidence colours are measured, not decorative.
 3. **Nothing ships unmeasured.** A held-out evaluation with a popularity baseline, per-evidence ablations, a calibration table and a contradiction rate decides weights, thresholds and whether a feature stays.
 4. **Structure is learned from counts, not hand-listed.** Cast composition, attribute exclusivity, studio conventions and tag interactions all come from conditional tables; there are no curated tag families, synonym lists or rules.
-5. **Correction, not double counting.** Every joint table (performer combinations, performer x studio, director under studio, sub-studio under network, conditioned co-occurrence) contributes only what it adds beyond its parts, measured against the raw naive-Bayes estimate.
+5. **Correction, not double counting.** Every joint table (performer combinations, performer x studio, sub-studio under network, conditioned co-occurrence) contributes only what it adds beyond its parts, measured against the raw naive-Bayes estimate - and whether something *is* a part of something else is checked against the data (directors turned out to span studios, so they are independent evidence).
 
 ## 2. Method
 
@@ -41,7 +41,7 @@ D_e(c) = logit P^(c | e) - logit P(c)
 |---|---|---|
 | tag co-occurrence | `P^(c \| t)` for each existing tag `t` | global prior |
 | studio | `P^(c \| s)` | **the parent network's `P^(c \| network)`** when the studio is a small sub-studio (its stored table is complete), else the global prior. Networks are aggregated over their children at build time; studio x tag and performer x studio fall back to the network's tables when the sub-studio has none. 438 sub-studios hold 36% of studio-attributed scenes here (median 3 scenes). Measured neutral on recall even on small sub-studio scenes (36.7% vs 36.8%); kept because it costs nothing and gives those scenes network-based reasons. |
-| director | `P^(c \| director)` (free-text field, normalised; >= 5 scenes) | **the studio estimate**: a level under the studio, so a director is not counted twice with the studio they work in. ~9% of tagged scenes have one (growing). Measured neutral on director scenes (67.7% both; MRR +0.003); kept at low weight. |
+| director | `P^(c \| director)` (free-text scene field, normalised; >= 5 scenes) | global prior: an independent scene attribute. It was first built as a level under the studio (measured against the studio estimate) on the assumption that directors work within one studio; the data says otherwise here - only 49.7% of a director's scenes are at their most common studio and 43 of 79 directors spread across studios (Ricky Greenwood 22, Jim Powers 20) - and on director scenes the independent form scores no worse (68.7% vs 68.4% recall, precision/MRR within noise). `scoring.directorBase = 'studio'` keeps the other form available. ~9% of tagged scenes have a director (growing); weight 0.5. |
 | cast composition | `P^(c \| sorted gender codes)` e.g. `F,F`, `F,TF`, `TF,TF` | global prior |
 | year | `P^(c \| scene year)` - taxonomy / library drift | global prior |
 | performer attributes | `P^(c \| g:F)`, `P^(c \| hair:red)`, `P^(c \| eth:asian)`, `P^(c \| age:22-25)`, `P^(c \| ptag:<id>)` - per performer on the scene | global prior |
