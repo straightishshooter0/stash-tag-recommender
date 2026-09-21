@@ -1,0 +1,9 @@
+{
+  "name": "tag-recommender-embed-knn-experiment",
+  "private": true,
+  "type": "module",
+  "description": "Offline experiment: sentence-embedding kNN as text evidence. Not part of the plugin.",
+  "dependencies": {
+    "@huggingface/transformers": "^3"
+  }
+}
