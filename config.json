@@ -53,10 +53,12 @@
     "minTagTripleN": 30,
     "maxTagTripleTables": 6000,
     "directorMinScenes": 5,
-    "minTextDf": 20,
-    "textAliasSeed": 0,
-    "maxTextTokens": 6000,
-    "text": false
+    "text": true,
+    "textNgramOrder": 2,
+    "minTextDf": 10,
+    "maxTextTokens": 24000,
+    "textSubRatio": 1,
+    "textAliasSeed": 0
   },
   "scoring": {
     "mTag": 30,
@@ -84,7 +86,7 @@
       "combo": 0.5,
       "perfStudio": 1,
       "hierarchy": 1,
-      "text": 0,
+      "text": 0.25,
       "tagNeg": 2,
       "studioNeg": 1.5,
       "tagComp": 0.5,
@@ -106,13 +108,13 @@
     "mTagPair": 3,
     "tagPairAgg": "max",
     "calibration": {
-      "a": 0.2574,
-      "b": -1.9004
+      "a": 0.2407,
+      "b": -2.0615
     },
     "mTagTriple": 3,
     "mDirector": 10,
     "directorBase": "prior",
-    "mText": 100,
+    "mText": 3,
     "textAgg": "max"
   },
   "eval": {

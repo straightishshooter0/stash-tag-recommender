@@ -1,9 +1,10 @@
 name: tag-recommender
-version: 3.3.0
+version: 3.4.0
 description: >-
   Suggests tags while editing a scene, from association statistics mined
   read-only from your own library (naive-Bayes log-odds over co-occurrence,
-  performer, cast and studio evidence; no generative AI). Self-contained:
+  performer, cast, studio and description-text evidence; no generative AI).
+  Self-contained:
   the plugin pulls the library through Stash's own GraphQL endpoint and
   builds its model in your browser, then keeps it fresh on a cadence.
   Nothing runs on the Stash host and nothing is written to it.

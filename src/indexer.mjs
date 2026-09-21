@@ -13,7 +13,7 @@
 //     studio: { [sid]: { n, t, neg? } }           parent networks included, aggregated over children
 //     studioParent: { [sid]: parentSid }          sub-studio -> network (the scorer shrinks toward it)
 //     director: { [name]: { n, t, neg? } }        normalised director name (>= directorMinScenes)
-//     text:   { [token]: { n, t } }               title/details token -> tags (alias-seeded; off by default)
+//     text:   { [gram]: { n, t } }                title/details n-gram (orders 1..textOrder) -> tags (off by default)
 //     perf:   { [pid]: { n, t?, y?: { [year]: [nYear, ...flat] }, a?: [attrKey], b?: birthdate } }
 //     attr:   { [key]: { n, t } }                 g:F | hair:red | eth:asian | age:22-25 | ptag:<ci>
 //     comp:   { [key]: { n, t } }                 "F,F" | "F,TF" | ...
@@ -25,14 +25,14 @@
 //     combo:  { "p1|p2[|p3..]": { n, t } }        orders 2..comboMaxOrder, bounded per order
 //     ps:     { "p|s": { n, t } }                 bounded by perfStudioMinScenes / maxPerfStudios
 //     hier:   { [ci]: { p: [ci], c: [ci] } }
-//     comboMaxOrder, perfYearK, studioK, perfNames, studioNames }
+//     comboMaxOrder, textOrder, perfYearK, studioK, perfNames, studioNames }
 //
 // Population: only scenes carrying at least one tag (config.build.requireTags).
 // An untagged scene says nothing about which tags apply, so priors and
 // conditionals are estimated over the tagged library.
 
 import {
-  GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, directorKey, textTokens,
+  GENDER_CODE, ageBand, performerAttrKeys, compositionKey, comboKey, comboPerformers, directorKey, textTokens, textWords,
   shrunk, logit, clampP,
 } from './recommend.mjs';
 
@@ -72,7 +72,6 @@ function sceneTids(row, idx) {
 function accumulate(raw, B, X) {
   const { idx, T, base, staticKeys, gcode, perfById, parentOf, requireTags } = X;
   const maxOrder = B.comboMaxOrder ?? 5;
-  const vocab = raw.vocab || [];
 
   // Pre-pass: tagged-scene count per performer (used to pick combo members on big casts).
   const perfSceneCount = new Map();
@@ -87,7 +86,6 @@ function accumulate(raw, B, X) {
     studio: new Map(), perf: new Map(), attr: new Map(), comp: new Map(), year: new Map(),
     combo: new Map(), ps: new Map(),
     director: new Map(), // normalised director name -> Tbl
-    text: new Map(), // token -> Tbl (scenes whose title/details contain the token)
     perfYear: new Map(), // pid -> Map(year -> Tbl)
     ccAcc: new Map(), // "comp|tagIdx" -> Tbl (co-occurrence given the cast composition)
     stAcc: new Map(), // "studio|tagIdx" -> Tbl (co-occurrence given the studio)
@@ -118,7 +116,6 @@ function accumulate(raw, B, X) {
     }
     const dk = directorKey(row[5]);
     if (dk) tbl(A.director, dk).bump(tids);
-    for (const vi of row[6] || []) { const tk = vocab[vi]; if (tk) tbl(A.text, tk).bump(tids); }
     if (y) tbl(A.year, y).bump(tids);
 
     const P = [];
@@ -322,35 +319,102 @@ function buildDirector(A, B, Sel) {
   return out;
 }
 
-// Text: tokens seen in >= minTextDf scenes, plus a pseudo-count seed from each
-// tag's own name and aliases (a rare tag is pulled by its own vocabulary until
-// real counts take over). Bounded by impact. Off unless build.text is true.
-function buildText(A, B, X, Sel) {
+// Text: n-grams of each scene's title + details (orders 1..textNgramOrder),
+// mined Apriori-style one order at a time: an order-k gram is only counted
+// where both of its (k-1)-gram halves were kept, and is kept when it occurs in
+// >= minTextDf scenes and (k >= 2) in at most textSubRatio x the scenes of its
+// rarer half - a gram present in the same scenes as a shorter one carries the
+// same evidence. Tables are then seeded with each tag's own name and aliases
+// (textAliasSeed pseudo-counts) and bounded by impact. Off unless build.text.
+function buildText(raw, B, X, Sel) {
   const out = {};
-  if (B.text === false || !A.text.size) return out;
+  if (B.text !== true) return out;
+  const order = Math.max(1, B.textNgramOrder ?? 1);
   const minDf = B.minTextDf ?? 20;
-  const seed = B.textAliasSeed ?? 3;
+  const subRatio = B.textSubRatio ?? 1;
+  const seed = B.textAliasSeed ?? 0;
+
+  // Word sequences as small-int ids (a gram key is ids joined by ','), with each
+  // scene's tag indices; only tagged scenes with text take part.
+  const wordId = new Map();
+  const words = [];
+  const docs = []; // [Int32Array wordIds, tids]
+  for (const row of raw.scenes) {
+    if (typeof row[6] !== 'string' || !row[6]) continue;
+    const tids = sceneTids(row, X.idx);
+    if (!tids.length && X.requireTags) continue;
+    const ws = textWords(row[6]);
+    if (!ws.length) continue;
+    const ids = new Int32Array(ws.length);
+    for (let i = 0; i < ws.length; i++) {
+      let id = wordId.get(ws[i]);
+      if (id == null) { id = words.length; words.push(ws[i]); wordId.set(ws[i], id); }
+      ids[i] = id;
+    }
+    docs.push([ids, tids]);
+  }
+  if (!docs.length) return out;
+
+  const kept = new Map(); // gram key -> Tbl, every kept order
+  // prevKeys[d][i]: key of the kept (k-1)-gram starting at word i of doc d, or null.
+  let prevKeys = docs.map(([ids]) => new Array(ids.length).fill(null));
+  for (let k = 1; k <= order; k++) {
+    const candidate = (ids, pk, i) => (k === 1 ? String(ids[i]) : pk[i] && pk[i + 1] ? pk[i] + ',' + ids[i + k - 1] : null);
+    // Pass A: document frequency of every candidate gram.
+    const df = new Map();
+    for (let d = 0; d < docs.length; d++) {
+      const [ids] = docs[d], pk = prevKeys[d];
+      const inDoc = new Set();
+      for (let i = 0; i + k <= ids.length; i++) { const key = candidate(ids, pk, i); if (key) inDoc.add(key); }
+      for (const key of inDoc) df.set(key, (df.get(key) || 0) + 1);
+    }
+    // Pass B: tables for the grams that pass the floor and the redundancy test.
+    const nextKeys = [];
+    let any = false;
+    for (let d = 0; d < docs.length; d++) {
+      const [ids, tids] = docs[d], pk = prevKeys[d];
+      const nk = new Array(ids.length).fill(null);
+      const inDoc = new Set();
+      for (let i = 0; i + k <= ids.length; i++) {
+        const key = candidate(ids, pk, i);
+        if (!key) continue;
+        const n = df.get(key);
+        if (n < minDf) continue;
+        if (k > 1 && n > subRatio * Math.min(kept.get(pk[i]).n, kept.get(pk[i + 1]).n)) continue;
+        nk[i] = key;
+        inDoc.add(key);
+      }
+      for (const key of inDoc) tbl(kept, key).bump(tids);
+      if (inDoc.size) any = true;
+      nextKeys.push(nk);
+    }
+    prevKeys = nextKeys;
+    if (!any) break;
+  }
+
+  // Word-keyed tables, alias seeds, impact-bounded selection.
+  const byGram = new Map();
+  for (const [key, t] of kept) byGram.set(key.split(',').map((id) => words[id]).join(' '), t);
   const seeded = new Set();
   if (seed > 0) {
     for (const t of X.tagRows) {
       const ci = X.idx.get(String(t.id));
-      const toks = new Set(textTokens([t.name, ...(t.aliases || [])].join(' ')));
-      for (const tk of toks) {
-        const tb = tbl(A.text, tk);
+      for (const g of textTokens([t.name, ...(t.aliases || [])].join(' '), order)) {
+        const tb = tbl(byGram, g);
         tb.n += seed;
         tb.c.set(ci, (tb.c.get(ci) || 0) + seed);
-        seeded.add(tk);
+        seeded.add(g);
       }
     }
   }
   const entries = [];
-  for (const [tk, t] of A.text) {
-    if (t.n < minDf && !seeded.has(tk)) continue;
+  for (const [g, t] of byGram) {
+    if (t.n < minDf && !seeded.has(g)) continue;
     const s = Sel.select(t, Sel.K.text);
-    if (s.flat.length) entries.push([tk, t.n, s.flat, s.best]);
+    if (s.flat.length) entries.push([g, t.n, s.flat, s.best]);
   }
   entries.sort((a, b) => b[3] - a[3]);
-  for (const [tk, n, flat] of entries.slice(0, B.maxTextTokens ?? 6000)) out[tk] = { n, t: flat };
+  for (const [g, n, flat] of entries.slice(0, B.maxTextTokens ?? 6000)) out[g] = { n, t: flat };
   return out;
 }
 
@@ -620,7 +684,7 @@ export function buildArtifacts(raw, config) {
 
   const { cooc, coocNeg, adj } = buildCooc(A, X, Sel);
   const studio = buildStudio(A, Sel);
-  const text = buildText(A, B, X, Sel);
+  const text = buildText(raw, B, X, Sel);
   const director = buildDirector(A, B, Sel);
   const { perf, perfNames } = buildPerformers(A, B, X, Sel);
   const { cc, perComp } = buildCondComp(A, B, X, Sel, adj);
@@ -653,6 +717,7 @@ export function buildArtifacts(raw, config) {
     year: Sel.selectMap(A.year, K.year),
     combo: combos.out,
     comboMaxOrder: B.comboMaxOrder ?? 5,
+    textOrder: B.text === true ? Math.max(1, B.textNgramOrder ?? 1) : 0,
     perfYearK: K.perfYear,
     ps: pss.out,
     hier,
@@ -674,6 +739,7 @@ export function buildArtifacts(raw, config) {
     subStudios: Object.keys(model.studioParent).length,
     directors: Object.keys(director).length,
     textTokens: Object.keys(text).length,
+    textOrder: model.textOrder,
     attrKeys: Object.keys(model.attr).length,
     compositions: Object.keys(model.comp).length,
     years: Object.keys(model.year).length,

@@ -19,7 +19,7 @@
 // plus breakdowns by kept-tag count and by the size of the scene's studio.
 
 import { buildArtifacts } from './indexer.mjs';
-import { recommend } from './recommend.mjs';
+import { recommend, textWords } from './recommend.mjs';
 
 // --- CLI helpers -------------------------------------------------------------
 
@@ -79,7 +79,7 @@ export function shuffle(arr, rng) {
 //   studioMaxN    only scenes whose studio has at most N tagged scenes (small studios)
 //   subStudioOnly only scenes whose studio has a parent network
 //   onlyDirector  only scenes with a director
-//   onlyDetails   only scenes with >= 10 text tokens (a real description)
+//   onlyDetails   only scenes with >= 10 text words (a real description; needs a --text pull)
 // Returns { model, summary, cases, trainRaw, test, describe } where cases are
 // { held: Set(tagId), ctx } and describe is a one-line fold description.
 export function makeFold(raw, config, opts) {
@@ -100,7 +100,7 @@ export function makeFold(raw, config, opts) {
     && (studioMaxN == null || (r[2] && (allStudioN[r[2]] || 0) <= studioMaxN))
     && (!opts.subStudioOnly || (r[2] && hasParent.has(String(r[2]))))
     && (!opts.onlyDirector || !!r[5])
-    && (!opts.onlyDetails || (r[6] || []).length >= 10));
+    && (!opts.onlyDetails || textWords(typeof r[6] === 'string' ? r[6] : '').length >= 10));
   shuffle(eligible, mulberry32(seed));
   const test = eligible.slice(0, Math.min(testN, eligible.length));
   const testIds = new Set(test.map((r) => r[0]));
@@ -123,10 +123,9 @@ export function makeFold(raw, config, opts) {
     if (k >= tags.length) k = tags.length - 1;
     const performerInfo = {};
     for (const p of r[3] || []) if (perfInfoAll[String(p)]) performerInfo[String(p)] = perfInfoAll[String(p)];
-    const textTokens = (r[6] || []).map((vi) => (raw.vocab || [])[vi]).filter(Boolean);
     const ctx = {
       tags: tags.slice(k), performers: (r[3] || []).map(String), studio: r[2], date: r[1],
-      director: r[5] || null, textTokens, performerInfo,
+      director: r[5] || null, details: typeof r[6] === 'string' ? r[6] : '', performerInfo,
     };
     return { held: new Set(tags.slice(0, k)), ctx };
   });

@@ -7,6 +7,8 @@
 //   node build/index.mjs            fingerprint check; pull only if the DB changed
 //   node build/index.mjs --force    re-pull regardless
 //   node build/index.mjs --no-pull  rebuild model + bundle from the cached pull only
+//   node build/index.mjs --text     include scene title/details in the pull even when
+//                                   build.text is off (so text experiments can run offline)
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +23,7 @@ const distDir = path.join(rootDir, config.distDir);
 const args = process.argv.slice(2);
 const force = args.includes('--force');
 const noPull = args.includes('--no-pull');
+const withText = args.includes('--text') || config.build.text === true;
 
 const rawPath = path.join(dataDir, 'raw.json');
 const modelPath = path.join(dataDir, 'model.json');
@@ -52,7 +55,7 @@ async function pullOrReuse() {
   }
   log(meta ? 'fingerprint changed - full re-pull.' : 'no prior pull - full pull.');
   let last = '';
-  const opts = { perPage: config.perPage, pageDelayMs: config.pageDelayMs, text: config.build.text !== false };
+  const opts = { perPage: config.perPage, pageDelayMs: config.pageDelayMs, text: withText };
   const raw = await pullLibrary(client.query, opts, (label, done, total) => {
     const key = `${label}:${Math.floor((done / total) * 10)}`;
     if (key !== last) { last = key; log(`${label}: ${done}/${total}`); }

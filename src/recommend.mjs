@@ -99,9 +99,11 @@ export function performerAttrKeys(info, tagIndex) {
   return keys;
 }
 
-// Text tokens of a scene's title + details: lower-cased alphabetic unigrams of
-// 3+ chars, stop-words removed, unique, capped. Used at pull time (tables) and
-// at scoring time (the form's text), so both sides tokenise identically.
+// Text tokens of a scene's title + details. textWords: the lower-cased
+// alphabetic words of 3+ chars in reading order, stop-words removed, capped.
+// textTokens: the unique n-grams (space-joined) of orders 1..order over that
+// word sequence. Used at build time (tables) and at scoring time (the form's
+// text), so both sides tokenise identically.
 const STOPWORDS = new Set([
   'a', 'about', 'above', 'after', 'again', 'against', 'all', 'also', 'am', 'an', 'and', 'any', 'are', 'as', 'at',
   'be', 'because', 'been', 'before', 'being', 'below', 'between', 'both', 'but', 'by', 'can', 'could', 'did',
@@ -116,14 +118,24 @@ const STOPWORDS = new Set([
   'scene', 'video', 'watch', 'watching', 'get', 'gets', 'getting', 'one', 'two', 'like', 'really', 'big',
   'new', 'full', 'see',
 ]);
-export function textTokens(s, cap = 400) {
-  const out = new Set();
-  if (!s) return [];
+export function textWords(s, cap = 400) {
+  const out = [];
+  if (!s) return out;
   for (const w of String(s).toLowerCase().match(/[a-z][a-z']{2,}/g) || []) {
     const t = w.replace(/'/g, '');
     if (t.length < 3 || STOPWORDS.has(t)) continue;
-    out.add(t);
-    if (out.size >= cap) break;
+    out.push(t);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+export function textTokens(s, order = 1, cap = 400) {
+  const words = Array.isArray(s) ? s : textWords(s, cap);
+  const out = new Set();
+  for (let i = 0; i < words.length; i++) {
+    let g = words[i];
+    out.add(g);
+    for (let k = 1; k < order && i + k < words.length; k++) { g += ' ' + words[i + k]; out.add(g); }
   }
   return [...out];
 }
@@ -744,14 +756,15 @@ function evHierarchy(R) {
   }
 }
 
-// Text: naive-Bayes evidence from the scene's title + details. Tokens in one
-// description are correlated, so per candidate the shifts are aggregated by
-// S.textAgg: 'sum' | 'max' | 'top3' (default).
+// Text: naive-Bayes evidence from the scene's title + details, tokenised into
+// the n-gram orders the model was built with. Grams in one description are
+// correlated (and a longer gram contains its shorter ones), so per candidate
+// the shifts are aggregated by S.textAgg: 'sum' | 'max' | 'top3' (default).
 function evText(R) {
   const { ctx, model, S, existing, deltaOf, add } = R;
   const wText = R.w('text');
   if (!wText || !model.text) return;
-  const tokens = Array.isArray(ctx.textTokens) ? ctx.textTokens : textTokens(`${ctx.title || ''} ${ctx.details || ''}`);
+  const tokens = textTokens(`${ctx.title || ''} ${ctx.details || ''}`, model.textOrder || 1);
   const per = new Map(); // c -> [[d, token], ...]
   for (const tk of tokens) {
     const tb = hasOwn(model.text, tk) ? model.text[tk] : null;

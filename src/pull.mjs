@@ -5,11 +5,10 @@
 // pullLibrary(query, { perPage, pageDelayMs, text }, onProgress) -> raw
 //   raw = { pulledAt, tags:[{id,name,aliases,parents,children}],
 //           performers:[{id,name,gender,birthdate,hair_color,ethnicity,tags}],
-//           studios:[{id,name,parent}], studioNames:{sid:name}, vocab:[token],
-//           scenes:[[id, date, studioId, [performerIds], [tagIds], director|null, [vocabIds]]] }
+//           studios:[{id,name,parent}], studioNames:{sid:name},
+//           scenes:[[id, date, studioId, [performerIds], [tagIds], director|null, text]] }
+//   text = "title details" when opts.text is set (the indexer tokenises it), else ''.
 // fingerprint(query) -> { sceneCount, tagCount, performerCount, latestUpdatedAt }
-
-import { textTokens } from './recommend.mjs';
 
 const pullSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -92,18 +91,10 @@ export async function pullLibrary(query, opts, onProgress) {
     }
   }
 
-  // Scene text is tokenised here and stored as vocabulary ids, so the cached
-  // pull stays small and the raw text never has to be kept.
   const scenes = [];
   const studioNames = {};
   const seen = new Set();
-  const vocab = [];
-  const vocabIdx = new Map();
-  const tokenIds = (sc) => textTokens(`${sc.title || ''} ${sc.details || ''}`).map((t) => {
-    let i = vocabIdx.get(t);
-    if (i == null) { i = vocab.length; vocab.push(t); vocabIdx.set(t, i); }
-    return i;
-  });
+  const sceneText = (sc) => `${sc.title || ''} ${sc.details || ''}`.trim();
   const sceneQuery = (p, n) => SCENE_QUERY(p, n, withText);
   for await (const rows of pages(sceneQuery, (d) => ({ count: d.findScenes.count, rows: d.findScenes.scenes }), 'scenes')) {
     for (const sc of rows) {
@@ -113,10 +104,10 @@ export async function pullLibrary(query, opts, onProgress) {
       if (sid) studioNames[sid] = sc.studio.name;
       scenes.push([
         str(sc), sc.date || null, sid, (sc.performers || []).map(str), (sc.tags || []).map(str),
-        sc.director ? String(sc.director) : null, withText ? tokenIds(sc) : [],
+        sc.director ? String(sc.director) : null, withText ? sceneText(sc) : '',
       ]);
     }
   }
   for (const s of studios) if (!studioNames[s.id]) studioNames[s.id] = s.name; // networks with no scenes of their own
-  return { pulledAt: new Date().toISOString(), tags, performers, studios, studioNames, vocab, scenes };
+  return { pulledAt: new Date().toISOString(), tags, performers, studios, studioNames, scenes };
 }
