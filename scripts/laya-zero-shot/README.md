@@ -17,6 +17,6 @@ node score.mjs laya-cases-seed1.json out.json --mode=rerank
 
 Result (2026-09-21): no usable signal. Among the plugin's top-100 candidates
 the AUC of Laya's probability for hidden-vs-absent tags is 0.54 (prior alone
-0.77, plugin 0.91); ranking by Laya alone scores 2% recall@15 (popularity 36%),
+0.77, plugin 0.91) and it answers yes to most tags regardless of the text; ranking by Laya alone scores 2% recall@15 (popularity 36%),
 and adding it to the plugin at any weight is flat to strongly negative. See
 PRD section 8.

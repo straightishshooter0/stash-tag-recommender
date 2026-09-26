@@ -34,6 +34,14 @@ function tagLike(exact, re) {
 }
 const FEMALE = { name: 'x', gender: 'FEMALE' };
 
+// Library-specific regression cases (tag / studio names from the user's own
+// catalogue) live in check.cases.json, which is git-ignored; see
+// check.cases.example.json for the shape. Without it those checks are SKIPPED.
+const casesPath = path.join(rootDir, 'check.cases.json');
+const CASES = existsSync(casesPath) ? JSON.parse(readFileSync(casesPath, 'utf8')) : null;
+const caseTag = (c) => (c ? tagLike(String(c.name).toLowerCase(), new RegExp(c.pattern || '^' + c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')) : undefined);
+const skip = (what) => console.log(`SKIP  ${what} (no check.cases.json)`);
+
 // 1. Static read-only guard: no GraphQL mutation operation anywhere in the sources.
 {
   const files = [
@@ -57,64 +65,73 @@ const client = createClient(config.endpoint);
   check('tag count matches live DB', model.tags.length === live.findTags.count, `model=${model.tags.length} live=${live.findTags.count}`);
 }
 
-// 4. Known association: the strongest co-occurrence partner of "Trans Fucks Trans" surfaces it.
-const tft = tagLike('trans fucks trans', /^trans fucks trans/i);
-if (tft) {
-  const tftCi = idx.get(tft);
-  // Strongest well-supported partner by shrunk shift (raw lift would pick a support-2 artifact).
+// 4. Known association, chosen from the data: take a mid-frequency tag (the
+//    20th most used), find its strongest well-supported co-occurrence partner
+//    (shrunk lift; raw lift would pick a support-2 artifact), and check that a
+//    scene carrying the partner gets the tag suggested.
+{
+  const order = model.base.map((n, i) => [i, n]).sort((a, b) => b[1] - a[1]);
+  const target = order[Math.min(19, order.length - 1)][0];
   let best = null;
-  const prior = model.base[tftCi] / model.N;
+  const prior = model.base[target] / model.N;
   for (const [t, flat] of Object.entries(model.cooc)) {
+    if (Number(t) === target) continue;
     for (let i = 0; i < flat.length; i += 2) {
-      if (flat[i] !== tftCi || flat[i + 1] < 10) continue;
+      if (flat[i] !== target || flat[i + 1] < 10) continue;
       const lift = (flat[i + 1] + 10 * prior) / (model.base[Number(t)] + 10) / prior;
       if (!best || lift > best.lift) best = { t: Number(t), lift, count: flat[i + 1] };
     }
   }
+  const tid = model.tags[target];
   const res = best ? recommend({ tags: [model.tags[best.t]] }, model, config) : [];
-  const hit = res.find((r) => r.tagId === tft);
-  const detail = best ? `lift ${best.lift.toFixed(1)} support ${best.count} rank ${rankOf(res, tft)} p=${hit && hit.p}` : 'no partner';
-  check(`cooc: "${best && model.names[best.t]}" -> "Trans Fucks Trans" in top-N`, !!hit, detail);
-} else check('tag "Trans Fucks Trans" exists', false);
-
-// 4b. Negative evidence: a present "Threesome (BBG)" must lower "Lesbian" (P(L|BBG) = 0.6% vs 10% prior).
-{
-  const les = tagLike('lesbian', /^lesbian$/i);
-  const bbg = tagLike('threesome (bbg)', /^threesome \(bbg\)/i);
-  const bh = tagLike('brown hair (female)', /^brown hair \(female\)/i);
-  if (les && bbg && bh) {
-    const pOf = (tags) => { const r = recommend({ tags }, model, wide).find((x) => x.tagId === les); return r ? r.p : 0; };
-    const without = pOf([bh]), withBbg = pOf([bh, bbg]);
-    const top = recommend({ tags: [bh, bbg] }, model, config);
-    check('negative evidence: "Threesome (BBG)" lowers "Lesbian" and keeps it out of the top-N',
-      withBbg < without && !top.some((r) => r.tagId === les), `p ${without} -> ${withBbg}`);
-  } else check('tags for the negative-evidence check exist', false);
+  const hit = res.find((r) => r.tagId === tid);
+  const detail = best ? `lift ${best.lift.toFixed(1)} support ${best.count} rank ${rankOf(res, tid)} p=${hit && hit.p}` : 'no partner';
+  check(`cooc: strongest partner of "${nameOf(tid)}" surfaces it`, !!hit, detail);
 }
 
-// 4d. Studio x tag: "Asshole Fever" is mostly twosomes but never tags one on its BBG scenes.
-{
-  const bbg = tagLike('threesome (bbg)', /^threesome \(bbg\)/i);
-  const ts = tagLike('twosome (straight)', /^twosome \(straight\)/i);
-  const sid = Object.entries(model.studioNames).find(([, n]) => n === 'Asshole Fever');
-  if (bbg && ts && sid) {
-    const res = recommend({ tags: [bbg], studio: sid[0] }, model, config);
+// 4b. Negative evidence (case from check.cases.json): a present tag must lower a
+//     tag it strongly suppresses and keep it out of the top-N.
+if (!CASES || !CASES.negative) skip('negative evidence case');
+else {
+  const { present, suppressed, context } = CASES.negative;
+  const sup = caseTag(suppressed), pre = caseTag(present), ctx = caseTag(context);
+  if (sup && pre && ctx) {
+    const pOf = (tags) => { const r = recommend({ tags }, model, wide).find((x) => x.tagId === sup); return r ? r.p : 0; };
+    const without = pOf([ctx]), withPre = pOf([ctx, pre]);
+    const top = recommend({ tags: [ctx, pre] }, model, config);
+    check(`negative evidence: "${nameOf(pre)}" lowers "${nameOf(sup)}" and keeps it out of the top-N`,
+      withPre < without && !top.some((r) => r.tagId === sup), `p ${without} -> ${withPre}`);
+  } else check('tags for the negative-evidence case exist', false);
+}
+
+// 4d. Studio x tag (case from check.cases.json): at a studio that never tags
+//     `absent` on its `present` scenes, `absent` must not be suggested.
+if (!CASES || !CASES.studioTag) skip('studio x tag case');
+else {
+  const { studio, present, absent } = CASES.studioTag;
+  const pre = caseTag(present), abs = caseTag(absent);
+  const sid = Object.entries(model.studioNames).find(([, n]) => n === studio);
+  if (pre && abs && sid) {
+    const res = recommend({ tags: [pre], studio: sid[0] }, model, config);
     const tables = Object.keys((model.st || {})[sid[0]] || {}).length;
-    check('studio x tag: BBG at Asshole Fever -> no "Twosome (Straight)"', !res.some((r) => r.tagId === ts),
+    check(`studio x tag: "${nameOf(pre)}" at the case studio -> no "${nameOf(abs)}"`, !res.some((r) => r.tagId === abs),
       `${res.length} suggestions, tables for studio: ${tables}`);
-  } else check('tags/studio for the studio x tag check exist', false);
+  } else check('tags/studio for the studio x tag case exist', false);
 }
 
-// 4f. Text: a description alone (no tags/performers/studio) pulls in the tags it talks about.
-{
-  const anal = tagLike('anal', /^anal$/i), creampie = tagLike('creampie', /^creampie$/i);
-  if (!config.build || config.build.text === false) console.log('SKIP  text evidence is disabled (build.text = false)');
-  else if (anal && creampie && model.text) {
-    const details = 'She takes it in the ass and gets an anal creampie at the end.';
-    const res = recommend({ title: 'Backdoor creampie', details }, model, config);
+// 4f. Text (case from check.cases.json): a description alone (no tags,
+//     performers or studio) that names two tags pulls both in.
+if (!config.build || config.build.text !== true) console.log('SKIP  text evidence is disabled (build.text = false)');
+else if (!CASES || !CASES.text) skip('text case');
+else {
+  const [a, b] = (CASES.text.tags || []).map(caseTag);
+  if (a && b && model.text) {
+    const details = `A scene with ${nameOf(a).toLowerCase()} and ${nameOf(b).toLowerCase()}.`;
+    const res = recommend({ title: '', details }, model, config);
     const ids = new Set(res.map((r) => r.tagId));
-    check(`text: description mentioning anal + creampie -> both tags suggested (${Object.keys(model.text).length} token tables)`,
-      ids.has(anal) && ids.has(creampie), res.slice(0, 5).map((r) => r.name).join(', '));
-  } else check('text tables and the Anal / Creampie tags exist', false);
+    check(`text: a description naming "${nameOf(a)}" + "${nameOf(b)}" -> both suggested (${Object.keys(model.text).length} token tables)`,
+      ids.has(a) && ids.has(b), res.slice(0, 5).map((r) => r.name).join(', '));
+  } else check('text tables and the two text-case tags exist', false);
 }
 
 // 4e. Studio hierarchy: a tiny sub-studio inherits its network's profile.
@@ -132,27 +149,27 @@ if (tft) {
   } else check('a tiny sub-studio under a large network exists', false);
 }
 
-// 4c. Composition-conditioned co-occurrence: one female performer + "Brown Hair (Female)"
-//     -> other hair-colour tags drop out; with two females "Blonde" stays possible.
-{
-  const bh = tagLike('brown hair (female)', /^brown hair \(female\)/i);
-  const blonde = tagLike('blonde', /^blond(e)? hair \(female\)|^blonde$/i);
-  const others = [
-    blonde, tagLike('black hair (female)', /^black hair \(female\)/i), tagLike('redhead (female)', /^red(head| hair) \(female\)/i),
-  ].filter(Boolean);
+// 4c. Composition-conditioned co-occurrence (case from check.cases.json): one
+//     female performer + one hair-colour tag -> the other hair-colour tags drop
+//     out; with two females the second colour becomes possible again.
+if (!CASES || !CASES.cast) skip('cast-conditioned case');
+else {
+  const bh = caseTag(CASES.cast.context);
+  const second = caseTag(CASES.cast.second);
+  const others = [second, ...(CASES.cast.others || []).map(caseTag)].filter(Boolean);
   const tables = model.cc && model.cc.F;
-  if (bh && others.length && tables) {
+  if (bh && second && tables) {
     const one = recommend({ tags: [bh], performers: ['x'], performerInfo: { x: FEMALE } }, model, config);
     const leaked = one.filter((r) => others.includes(r.tagId)).map((r) => r.name);
-    check(`cast-conditioned cooc: 1 female + "Brown Hair (Female)" -> no other hair tags (${Object.keys(tables).length} tags conditioned on "F")`,
+    check(`cast-conditioned cooc: 1 female + "${nameOf(bh)}" -> none of the other colour tags (${Object.keys(tables).length} tags conditioned on "F")`,
       leaked.length === 0, leaked.length ? 'leaked ' + leaked.join(', ') : `${one.length} suggestions`);
     const pOf = (perfs) => {
-      const r = recommend({ tags: [bh], performers: Object.keys(perfs), performerInfo: perfs }, model, wide).find((x) => x.tagId === blonde);
+      const r = recommend({ tags: [bh], performers: Object.keys(perfs), performerInfo: perfs }, model, wide).find((x) => x.tagId === second);
       return r ? r.p : 0;
     };
     const p1 = pOf({ x: FEMALE }), p2 = pOf({ x: FEMALE, y: { name: 'y', gender: 'FEMALE' } });
-    check(`cast-conditioned cooc: two females -> "${nameOf(blonde)}" more likely than with one`, p2 > p1, `p ${p1} (F) vs ${p2} (F,F)`);
-  } else check('composition-conditioned tables and hair tags exist', false);
+    check(`cast-conditioned cooc: two females -> "${nameOf(second)}" more likely than with one`, p2 > p1, `p ${p1} (F) vs ${p2} (F,F)`);
+  } else check('composition-conditioned tables and the cast-case tags exist', false);
 }
 
 // 5. Cast composition alone (unknown performers, only genders) surfaces the composition's top tag.
@@ -211,10 +228,12 @@ if (tft) {
   check('scoring speed < 5 ms per scene', ms < 5, `${ms.toFixed(3)} ms`);
 }
 
-// 9. The exact query the panel uses (read-only).
+// 9. The exact query the panel uses (read-only), on a scene from the live sample above.
 {
-  const d = await client.query(SCENE_CONTEXT_QUERY(86265));
-  check('findScene context query works', !!(d && d.findScene), d && d.findScene ? `"${d.findScene.title}"` : 'not found');
+  const probe = await client.query('{ findScenes(filter:{page:1, per_page:1, sort:"id", direction:DESC}){ scenes { id } } }');
+  const sceneId = probe.findScenes.scenes[0] && probe.findScenes.scenes[0].id;
+  const d = sceneId != null ? await client.query(SCENE_CONTEXT_QUERY(sceneId)) : null;
+  check('findScene context query works', !!(d && d.findScene), d && d.findScene ? `scene ${sceneId}` : 'not found');
 }
 
 // 10. Bundle smoke test in a VM with a minimal fake DOM: page branch loads, exposes

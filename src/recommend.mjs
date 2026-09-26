@@ -272,8 +272,9 @@ function evTag(R) {
   }
 }
 
-// Negative evidence: tags an existing tag strongly suppresses (e.g. a threesome
-// tag vs a lesbian tag). Capped so one table cannot veto outright.
+// Negative evidence: tags an existing tag strongly suppresses (a group-scene
+// tag vs a tag that never co-occurs with it). Capped so one table cannot veto
+// outright.
 function evTagNeg(R) {
   const { model, base, S, existing, deltaOf, add, negCap } = R;
   const wTagNeg = R.w('tagNeg');
@@ -551,9 +552,9 @@ function evCorrection(R, count, n, basep, m) {
 }
 
 // Studio x tag: how an existing tag's co-occurrence with c changes AT this
-// studio, beyond studio + tag separately (e.g. a studio that mostly shoots
-// twosomes but never tags one on its threesome scenes). The sub-studio's own
-// table when it exists, else the network's.
+// studio, beyond studio + tag separately (e.g. a studio whose usual tag is
+// never applied on scenes carrying some other tag). The sub-studio's own table
+// when it exists, else the network's.
 function evStudioTag(R) {
   const { model, S, studio, network, existing, lp, add } = R;
   const wStudioTag = R.w('studioTag');

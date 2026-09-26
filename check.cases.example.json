@@ -1,0 +1,21 @@
+{
+  "_comment": "Copy to check.cases.json (git-ignored) and fill in tags from your own catalogue. `name` is matched exactly (case-insensitive); `pattern` is a fallback regex over tag names, the most used match wins. Each block is optional; missing blocks are skipped.",
+  "negative": {
+    "present": { "name": "A tag that is on the scene" },
+    "suppressed": { "name": "A tag that almost never co-occurs with it" },
+    "context": { "name": "Any unrelated tag also on the scene" }
+  },
+  "studioTag": {
+    "studio": "A studio name",
+    "present": { "name": "A tag on the scene" },
+    "absent": { "name": "A tag this studio never applies together with it" }
+  },
+  "text": {
+    "tags": [{ "name": "First tag named in a description" }, { "name": "Second tag named in a description" }]
+  },
+  "cast": {
+    "context": { "name": "One female hair-colour tag" },
+    "second": { "name": "Another female hair-colour tag" },
+    "others": [{ "name": "A third female hair-colour tag" }]
+  }
+}
