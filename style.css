@@ -75,3 +75,8 @@
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
 }
 #tagrec-toggle:hover { border-color: #4c6ef5; }
+
+/* Hide floating toggle on mobile where it's intrusive */
+@media (max-width: 768px) {
+  #tagrec-toggle { display: none; }
+}
