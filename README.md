@@ -66,7 +66,15 @@ Bundle ~100 KB (code only; the model lives in the browser's IndexedDB, ~10 MB wi
 
 ## Install
 
-### Option 1: Manual Installation
+### Option 1: Plugin Manager (recommended)
+
+Install directly from Stash's plugin manager:
+
+1. Settings > Plugins > Add Source
+2. URL: `https://straightishshooter0.github.io/stash-tag-recommender/main/index.yml`
+3. Find "tag-recommender" in Available Plugins and click Install
+
+### Option 2: Manual Installation
 
 1. Download the latest release or clone this repo
 2. Copy the `plugins/tag-recommender/` folder into your Stash config directory's `plugins/` folder:
@@ -78,14 +86,6 @@ Bundle ~100 KB (code only; the model lives in the browser's IndexedDB, ~10 MB wi
    - `dist/recommender.js`
 4. Settings > Plugins > Reload plugins
 5. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
-
-### Option 2: Plugin Manager (recommended)
-
-Install directly from Stash's plugin manager:
-
-1. Settings > Plugins > Add Source
-2. URL: `https://straightishshooter0.github.io/stash-tag-recommender/main/index.yml`
-3. Find "tag-recommender" in Available Plugins and click Install
 
 Requirements on the Stash host: none. Traffic from the plugin: read-only queries (the pull, the fingerprint, one `findScene` per scene at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.
 
