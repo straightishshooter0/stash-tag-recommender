@@ -23,7 +23,8 @@ eval.mjs           held-out evaluation, ablations, calibration, tuning (offline,
 check.mjs          sanity suite (static read-only guard, live counts, associations, speed, bundle == eval indexer)
 server.mjs         companion API + page for manual verification (port 8791)
 scripts/           one-off experiments; not part of the plugin and not referenced by it
-tag-recommender.yml  Stash plugin manifest (UI assets + the cadence setting; no host-side exec)
+plugins/tag-recommender/  Stash plugin package (manifest, CSS, bundle)
+build_site.sh      script to build plugin index for Stash plugin manager
 ```
 
 ## Build, evaluate, check
@@ -65,9 +66,26 @@ Bundle ~100 KB (code only; the model lives in the browser's IndexedDB, ~10 MB wi
 
 ## Install
 
-1. Copy `tag-recommender.yml`, `style.css` and `dist/recommender.js` (build it with `node build/index.mjs --no-pull` after a first `node build/index.mjs`, or take it from a release) into a `tag-recommender/` folder under your Stash config directory's `plugins/`.
-2. Settings > Plugins > Reload plugins.
-3. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
+### Option 1: Manual Installation
+
+1. Download the latest release or clone this repo
+2. Copy the `plugins/tag-recommender/` folder into your Stash config directory's `plugins/` folder:
+   - **Windows:** `%USERPROFILE%\.stash\plugins\tag-recommender\`
+   - **Linux/macOS:** `~/.stash/plugins/tag-recommender/`
+3. The folder should contain:
+   - `tag-recommender.yml`
+   - `style.css`
+   - `dist/recommender.js`
+4. Settings > Plugins > Reload plugins
+5. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
+
+### Option 2: Plugin Manager (once GitHub Pages is enabled)
+
+Once this repo is made public and GitHub Pages is enabled:
+
+1. Settings > Plugins > Add Source
+2. URL: `https://straightishshooter0.github.io/stash-tag-recommender/main/index.yml`
+3. Find "tag-recommender" in Available Plugins and click Install
 
 Requirements on the Stash host: none. Traffic from the plugin: read-only queries (the pull, the fingerprint, one `findScene` per scene at most every 2.5 s while the editor is open) and no mutations. Staging a tag only manipulates the unsaved form.
 
