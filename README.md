@@ -79,9 +79,9 @@ Bundle ~100 KB (code only; the model lives in the browser's IndexedDB, ~10 MB wi
 4. Settings > Plugins > Reload plugins
 5. Open a scene, click Edit. The first time, the panel shows "Building tag model..." for ~20-30 s (88k scenes; it scales with library size), then suggestions appear. Every browser you use builds its own copy once.
 
-### Option 2: Plugin Manager (once GitHub Pages is enabled)
+### Option 2: Plugin Manager (recommended)
 
-Once this repo is made public and GitHub Pages is enabled:
+Install directly from Stash's plugin manager:
 
 1. Settings > Plugins > Add Source
 2. URL: `https://straightishshooter0.github.io/stash-tag-recommender/main/index.yml`
