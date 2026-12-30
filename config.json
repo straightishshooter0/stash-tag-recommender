@@ -1,5 +1,5 @@
 {
-  "endpoint": "http://192.168.55.246:9999/graphql",
+  "endpoint": "http://localhost:9999/graphql",
   "perPage": 1000,
   "pageDelayMs": 50,
   "dataDir": "data",
