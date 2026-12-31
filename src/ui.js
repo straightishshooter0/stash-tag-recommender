@@ -517,8 +517,12 @@ function renderPanel(sceneId, results, mode) {
   const list = panel.querySelector('.tagrec-list');
   if (!list) return;
   list.textContent = '';
-  if (!results.length && MODEL) {
-    list.appendChild(el('div', { class: 'tagrec-empty', text: 'No suggestions yet - add tags, performers or a studio to this scene.' }));
+  if (!results.length) {
+    if (!MODEL) {
+      list.appendChild(el('div', { class: 'tagrec-empty', text: 'Building tag model from your library... This happens once and takes about 20-30 seconds.' }));
+    } else {
+      list.appendChild(el('div', { class: 'tagrec-empty', text: 'No suggestions yet - add tags, performers or a studio to this scene.' }));
+    }
   }
   for (const r of results) list.appendChild(suggestionRow(sceneId, r));
   attachPanel(panel, mode);
@@ -535,21 +539,11 @@ function openEditTab() {
   }
   return false;
 }
-// Floating button shown on a scene page while the panel is hidden: re-shows
-// it or opens the Edit tab.
+// The floating toggle button was removed; this only cleans up any stale node
+// (e.g. from a page loaded before the update) so call sites can stay as-is.
 function updateToggle(sceneId, fieldFound) {
-  let btn = document.getElementById(TAGREC_TOGGLE_ID);
-  const show = !!sceneId && !document.getElementById(TAGREC_PANEL_ID);
-  if (!show) { if (btn) btn.remove(); return; }
-  if (!btn) {
-    btn = el('button', { id: TAGREC_TOGGLE_ID, class: 'tagrec-toggle', text: '🏷' });
-    document.body.appendChild(btn);
-  }
-  btn.title = fieldFound ? 'Show tag suggestions' : 'Open the Edit tab for tag suggestions';
-  btn.onclick = onClick(() => {
-    if (sceneId && dismissed.has(sceneId)) { dismissed.delete(sceneId); lastKey = ''; tick(); return; }
-    openEditTab();
-  });
+  const btn = document.getElementById(TAGREC_TOGGLE_ID);
+  if (btn) btn.remove();
 }
 
 // --- Settings > Plugins: a Rebuild button on this plugin's card --------------
